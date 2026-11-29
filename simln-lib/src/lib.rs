@@ -30,6 +30,9 @@ use triggered::{Listener, Trigger};
 use self::defined_activity::DefinedPaymentActivity;
 use self::event_log::EventLog;
 use self::random_activity::{NetworkGraphView, RandomPaymentActivity};
+pub use self::sampled_activity::SampledWorkload;
+use self::sampled_activity::{DrawFailure, ReceiverPool, SampledPayments};
+use self::sim_node::LocalChannel;
 
 pub mod batched_writer;
 pub mod cln;
@@ -44,6 +47,7 @@ pub mod probing;
 mod random_activity;
 #[cfg(feature = "virtual-time")]
 pub mod runtime;
+mod sampled_activity;
 pub mod serializers;
 pub mod sim_node;
 mod test_utils;
@@ -220,6 +224,8 @@ enum Workload<'a> {
     Activity(&'a [ActivityDefinition]),
     /// Payments replayed from a trace.
     Trace(Vec<TracePayment>),
+    /// Payments drawn from a pool of amounts, at a network-wide rate.
+    Sampled(SampledWorkload),
 }
 
 /// Represents errors that can occur during simulation execution.
@@ -383,6 +389,13 @@ pub trait LightningNode: Send + Sync {
     async fn channel_capacities(&self) -> Result<u64, LightningError>;
     /// Get the network graph from the point of view of a given node.
     async fn get_graph(&self) -> Result<Graph, LightningError>;
+    /// Lists the node's own channels with what it could currently send over each. Only simulated nodes support this
+    /// (sampled payments draw their amounts from it); other nodes return an error.
+    async fn list_channels(&self) -> Result<Vec<LocalChannel>, LightningError> {
+        Err(LightningError::ListChannelsError(
+            "listing channels is only supported on simulated nodes".to_string(),
+        ))
+    }
 }
 
 /// Represents an error that occurs when generating a destination for a payment.
@@ -719,6 +732,8 @@ enum ExecutorPayments {
     /// The source's payments from a trace, in the order to send them. Each is sent at its own time after the start
     /// of the simulation, so that rounding can't accumulate over a long trace.
     Trace(VecDeque<TracePayment>),
+    /// Payments drawn when they are sent, from the source's live channel balances. See [SampledWorkload].
+    Sampled(SampledPayments),
 }
 
 struct PaymentEvent {
@@ -727,8 +742,8 @@ struct PaymentEvent {
     executor_id: usize,
     source: PublicKey,
     execution_time: SystemTime,
-    destination: NodeInfo,
-    amount: u64,
+    /// The destination and amount, or `None` for a sampled payment, which is drawn when it is sent.
+    payment: Option<(NodeInfo, u64)>,
 }
 
 struct ExecutorPaymentTracker {
@@ -896,6 +911,46 @@ impl<C: Clock + 'static> Simulation<C> {
         Ok(())
     }
 
+    /// Validates sampled payments: a non-empty pool of non-zero amounts, a positive rate, and senders that we control.
+    fn validate_sampled(&self, workload: &SampledWorkload) -> Result<(), LightningError> {
+        if workload.amounts_msat.is_empty() {
+            return Err(LightningError::ValidationError(
+                "The pool of sampled amounts is empty".to_string(),
+            ));
+        }
+        if workload.amounts_msat.contains(&0) {
+            return Err(LightningError::ValidationError(
+                "The pool of sampled amounts contains a zero amount".to_string(),
+            ));
+        }
+        if !(workload.payments_per_sec.is_finite() && workload.payments_per_sec > 0.0) {
+            return Err(LightningError::ValidationError(format!(
+                "payments_per_sec must be a positive number, got {}",
+                workload.payments_per_sec
+            )));
+        }
+        if self.nodes.len() < 2 {
+            return Err(LightningError::ValidationError(
+                "At least two nodes required for sampled payments.".to_string(),
+            ));
+        }
+        if let Some(senders) = &workload.senders {
+            if senders.is_empty() {
+                return Err(LightningError::ValidationError(
+                    "The list of senders is empty".to_string(),
+                ));
+            }
+            for sender in senders {
+                if !self.nodes.contains_key(sender) {
+                    return Err(LightningError::ValidationError(format!(
+                        "Sampled payment sender {sender} not found in nodes"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// validates that the nodes are all on the same network and ensures that we're not running on mainnet.
     async fn validate_node_network(&self) -> Result<(), LightningError> {
         if self.nodes.is_empty() {
@@ -944,6 +999,12 @@ impl<C: Clock + 'static> Simulation<C> {
         self.run_workload(Workload::Trace(trace)).await
     }
 
+    /// Runs the simulation with payments drawn from a pool of amounts (see [SampledWorkload]), until the simulation's
+    /// total time is reached. Only supported on a simulated network.
+    pub async fn run_sampled(&self, workload: SampledWorkload) -> Result<(), SimulationError> {
+        self.run_workload(Workload::Sampled(workload)).await
+    }
+
     async fn run_workload(&self, workload: Workload<'_>) -> Result<(), SimulationError> {
         self.internal_run(workload).await?;
         // Close our TaskTracker and wait for any background tasks
@@ -984,6 +1045,15 @@ impl<C: Clock + 'static> Simulation<C> {
                     self.nodes.len()
                 );
             },
+            Workload::Sampled(workload) => {
+                self.validate_sampled(workload)?;
+                log::info!(
+                    "Sampling payments from {} amounts at {} payments/s on {} nodes.",
+                    workload.amounts_msat.len(),
+                    workload.payments_per_sec,
+                    self.nodes.len()
+                );
+            },
         }
 
         // Before we start the simulation up, start tasks that will be responsible for gathering simulation data.
@@ -999,6 +1069,7 @@ impl<C: Clock + 'static> Simulation<C> {
         let executors = match workload {
             Workload::Activity(activity) => self.activity_executors(activity).await,
             Workload::Trace(trace) => Ok(trace_executors(trace)),
+            Workload::Sampled(workload) => self.sampled_executors(workload).await,
         };
         let activities = match executors {
             Ok(a) => a,
@@ -1182,6 +1253,65 @@ impl<C: Clock + 'static> Simulation<C> {
         Ok(generators)
     }
 
+    /// Creates one executor per sender of sampled payments. Each sender sends at an equal share of the network-wide
+    /// rate, so that the senders together send `payments_per_sec` on average. Receivers are the nodes that support
+    /// keysend, ranked by their largest channel.
+    async fn sampled_executors(
+        &self,
+        workload: SampledWorkload,
+    ) -> Result<Vec<ExecutorKit>, SimulationError> {
+        let mut receivers = Vec::new();
+        for node in self.nodes.values() {
+            let info = node.get_info();
+            if !info.features.supports_keysend() {
+                continue;
+            }
+            let largest = node
+                .list_channels()
+                .await?
+                .iter()
+                .map(|c| c.capacity_msat)
+                .max()
+                .unwrap_or(0);
+            receivers.push((largest, info.clone()));
+        }
+        let receivers = Arc::new(ReceiverPool::new(receivers));
+
+        let mut amounts = workload.amounts_msat;
+        amounts.sort_unstable();
+        let amounts = Arc::new(amounts);
+
+        let mut senders = workload
+            .senders
+            .unwrap_or_else(|| self.nodes.keys().copied().collect());
+        senders.sort();
+        senders.dedup();
+        let per_sender = workload.payments_per_sec / senders.len() as f64;
+        log::info!(
+            "Sampled payments: {} senders at {per_sender:.6} payments/s each (one every {:.1}s on average), {} \
+             receivers, amounts {}-{} msat.",
+            senders.len(),
+            1.0 / per_sender,
+            receivers.len(),
+            amounts[0],
+            amounts[amounts.len() - 1],
+        );
+
+        senders
+            .iter()
+            .map(|pk| {
+                let rng = MutRng::new(self.cfg.seed.map(|seed| (seed, Some(pk))));
+                Ok(ExecutorKit {
+                    source_info: self.nodes[pk].get_info().clone(),
+                    payments: ExecutorPayments::Sampled(
+                        SampledPayments::new(rng, per_sender, amounts.clone(), receivers.clone())
+                            .map_err(SimulationError::PaymentGenerationError)?,
+                    ),
+                })
+            })
+            .collect()
+    }
+
     /// Returns the list of nodes that are eligible for generating random activity on. This is the subset of nodes
     /// that have sufficient capacity to generate payments of our expected payment amount.
     async fn random_activity_nodes(&self) -> Result<Vec<ExecutorKit>, SimulationError> {
@@ -1336,8 +1466,7 @@ async fn produce_payment_events<C: Clock>(
                         executor_id,
                         source,
                         execution_time,
-                        destination,
-                        amount
+                        payment,
                     })) => {
                         let payment_tracker = payments_tracker.get_mut(executor_id).ok_or(SimulationError::PaymentGenerationError(
                                 PaymentGenerationError(format!("executor {executor_id} for {source} not found")),
@@ -1351,7 +1480,7 @@ async fn produce_payment_events<C: Clock>(
                             // seconds, trace payments to the millisecond.
                             Ok(elapsed) => match payment_tracker.executor.payments {
                                 ExecutorPayments::Generated { .. } => Duration::from_secs(elapsed.as_secs_f64().round() as u64),
-                                ExecutorPayments::Trace(_) => Duration::from_millis((elapsed.as_secs_f64() * 1000.0).round() as u64),
+                                ExecutorPayments::Trace(_) | ExecutorPayments::Sampled(_) => Duration::from_millis((elapsed.as_secs_f64() * 1000.0).round() as u64),
                             },
                             Err(_e) => {
                                 Duration::from_secs(0)
@@ -1377,7 +1506,7 @@ async fn produce_payment_events<C: Clock>(
                         // Only proceed with a payment if the amount is non-zero, otherwise skip this round. If we can't get
                         // a payment amount something has gone wrong (because we should have validated that we can always
                         // generate amounts), so we exit.
-                        if amount == 0 {
+                        if let Some((destination, 0)) = &payment {
                             log::debug!(
                                 "Skipping zero amount payment for {source} -> {}.", destination
                             );
@@ -1396,6 +1525,18 @@ async fn produce_payment_events<C: Clock>(
                             // destination.
                             _ = pe_clock.sleep(wait_time) => {
                                 generate_payment(&mut heap, executor_id, &mut payments_tracker, clock.now(), start_time).await?;
+
+                                // Sampled payments are drawn now, from the source's channels as they are at dispatch.
+                                let (destination, amount) = match payment {
+                                    Some(payment) => payment,
+                                    None => {
+                                        let sendable: Vec<u64> = node.list_channels().await?.iter().map(|c| c.next_outbound_htlc_limit_msat).collect();
+                                        match draw_sampled_payment(&payments_tracker[executor_id].executor, &sendable)? {
+                                            Some(payment) => payment,
+                                            None => continue,
+                                        }
+                                    },
+                                };
 
                                 // Stamp the dispatch time from the simulation clock now that the wait has elapsed.
                                 let dispatch_time = pe_clock.now();
@@ -1445,7 +1586,7 @@ async fn generate_payment(
         ))?;
     let source = executor.source_info.pubkey;
 
-    let (execution_time, destination, amount) = match &mut executor.payments {
+    let (execution_time, payment) = match &mut executor.payments {
         ExecutorPayments::Generated {
             network_generator,
             payment_generator,
@@ -1461,15 +1602,23 @@ async fn generate_payment(
             let amount = payment_generator
                 .payment_amount(capacity)
                 .map_err(SimulationError::PaymentGenerationError)?;
-            (base_time.checked_add(wait_time), destination, amount)
+            (
+                base_time.checked_add(wait_time),
+                Some((destination, amount)),
+            )
         },
         ExecutorPayments::Trace(payments) => match payments.pop_front() {
             Some(payment) => (
                 start_time.checked_add(payment.time),
-                payment.destination,
-                payment.amount_msat,
+                Some((payment.destination, payment.amount_msat)),
             ),
             None => return Ok(()),
+        },
+        ExecutorPayments::Sampled(sampled) => {
+            let wait_time = sampled
+                .next_wait()
+                .map_err(SimulationError::PaymentGenerationError)?;
+            (base_time.checked_add(wait_time), None)
         },
     };
 
@@ -1485,10 +1634,47 @@ async fn generate_payment(
         executor_id,
         source,
         execution_time,
-        destination,
-        amount,
+        payment,
     }));
     Ok(())
+}
+
+/// Draws a sampled payment, given what the source can currently send over each of its channels (msat). Returns `None`
+/// (after logging why) if no payment could be drawn this time, in which case the payment is skipped: the sender's next
+/// payment is already scheduled.
+fn draw_sampled_payment(
+    executor: &ExecutorKit,
+    sendable: &[u64],
+) -> Result<Option<(NodeInfo, u64)>, SimulationError> {
+    let ExecutorPayments::Sampled(sampled) = &executor.payments else {
+        return Err(SimulationError::PaymentGenerationError(
+            PaymentGenerationError(format!(
+                "payment from {} has no destination and is not sampled",
+                executor.source_info
+            )),
+        ));
+    };
+    let source = &executor.source_info.pubkey;
+    match sampled
+        .draw(source, sendable)
+        .map_err(SimulationError::PaymentGenerationError)?
+    {
+        Ok(payment) => Ok(Some(payment)),
+        Err(DrawFailure::NoSendableChannel) => {
+            log::debug!(
+                "Skipping sampled payment from {}: no channel can send the smallest amount.",
+                executor.source_info
+            );
+            Ok(None)
+        },
+        Err(DrawFailure::NoReceiver(amount)) => {
+            log::debug!(
+                "Skipping sampled payment of {amount} msat from {}: no receiver has a channel of twice that.",
+                executor.source_info
+            );
+            Ok(None)
+        },
+    }
 }
 
 /// Creates one executor per source node in a trace, holding that node's payments in time order. Payments with the
@@ -1943,8 +2129,7 @@ mod tests {
             executor_id: 0,
             source: source.pubkey,
             execution_time: when,
-            destination: destination.clone(),
-            amount: 1_000,
+            payment: Some((destination.clone(), 1_000)),
         };
 
         // Push the higher-keyed source first to prove that pop order is decided by the tie-break, not by

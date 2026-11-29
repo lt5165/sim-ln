@@ -12,7 +12,7 @@ use simln_lib::sim_node::{
 use simln_lib::{
     cln, cln::ClnNode, eclair, eclair::EclairNode, ldk_server, ldk_server::LdkServerNode, lnd,
     lnd::LndNode, serializers, ActivityDefinition, Amount, Interval, LightningError, LightningNode,
-    NodeId, NodeInfo, Simulation, SimulationCfg, TracePayment, WriteResults,
+    NodeId, NodeInfo, SampledWorkload, Simulation, SimulationCfg, TracePayment, WriteResults,
 };
 use simln_lib::{ShortChannelID, SimulationError};
 use std::collections::HashMap;
@@ -176,6 +176,24 @@ impl Cli {
             }
         }
 
+        if sim_params.sampled.is_some() {
+            if sim_params.sim_network.is_empty() {
+                return Err(anyhow!(
+                    "Sampled payments are only allowed when running on a simulated network"
+                ));
+            }
+            if sim_params.trace.is_some() || !sim_params.activity.is_empty() {
+                return Err(anyhow!(
+                    "Simulation file cannot contain sampled payments together with a trace or activity"
+                ));
+            }
+            if !sim_params.exclude.is_empty() {
+                return Err(anyhow!(
+                    "List of nodes to exclude is only allowed on random activity, not with sampled payments"
+                ));
+            }
+        }
+
         if !sim_params.exclude.is_empty() {
             if sim_params.sim_network.is_empty() {
                 return Err(anyhow!(
@@ -212,6 +230,39 @@ pub struct SimParams {
     /// the simulation file's folder. Only available on a simulated network, and not with `activity` or `exclude`.
     #[serde(default)]
     pub trace: Option<PathBuf>,
+    /// Optional sampled payments: each sender draws its payments from a pool of amounts, at a network-wide rate. Only
+    /// available on a simulated network, and not with `trace`, `activity` or `exclude`.
+    #[serde(default)]
+    pub sampled: Option<SampledParams>,
+}
+
+/// The `sampled` section of a simulation file. Paths are relative to the simulation file's folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampledParams {
+    /// CSV with an `amount_msat` column: the pool of amounts that payments are drawn from.
+    pub amounts: PathBuf,
+    /// Optional CSV with a `source` column (public key or unique alias) listing the nodes that send. Every node sends
+    /// when it is not set.
+    #[serde(default)]
+    pub senders: Option<PathBuf>,
+    /// The average number of payments per second across the whole network, split equally between the senders.
+    #[serde(default = "default_payments_per_sec")]
+    pub payments_per_sec: f64,
+}
+
+fn default_payments_per_sec() -> f64 {
+    2.0
+}
+
+#[derive(Debug, Deserialize)]
+struct AmountRow {
+    amount_msat: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SenderRow {
+    #[serde(with = "serializers::serde_node_id")]
+    source: NodeId,
 }
 
 /// One row of a trace CSV: `source` pays `destination` `amount_msat` (excluding routing fees) at `time_secs` after the
@@ -232,6 +283,8 @@ pub enum Payments {
     Activity(Vec<ActivityDefinition>),
     /// Payments replayed from a trace.
     Trace(Vec<TracePayment>),
+    /// Payments drawn from a pool of amounts.
+    Sampled(SampledWorkload),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -396,6 +449,7 @@ pub async fn create_simulation_with_network(
         exclude,
         probing,
         trace,
+        sampled,
     } = sim_params;
 
     // Convert nodes representation for parsing to SimulatedChannel
@@ -457,9 +511,14 @@ pub async fn create_simulation_with_network(
         nodes_dyn.remove(pk);
     }
 
-    let payments = match trace {
-        Some(path) => Payments::Trace(get_validated_trace(&nodes_dyn, &nodes_info, path).await?),
-        None => Payments::Activity(
+    let payments = match (trace, sampled) {
+        (Some(path), _) => {
+            Payments::Trace(get_validated_trace(&nodes_dyn, &nodes_info, path).await?)
+        },
+        (None, Some(sampled)) => {
+            Payments::Sampled(get_validated_sampled(&nodes_dyn, &nodes_info, sampled).await?)
+        },
+        (None, None) => Payments::Activity(
             get_validated_activities(&nodes_dyn, nodes_info, sim_params.activity.clone()).await?,
         ),
     };
@@ -517,6 +576,7 @@ pub async fn create_simulation(
         exclude: _,
         probing: _,
         trace: _,
+        sampled: _,
     } = sim_params;
 
     let (clients, clients_info) = get_clients(nodes.to_vec()).await?;
@@ -709,6 +769,17 @@ pub fn parse_sim_params(cli: &Cli) -> anyhow::Result<SimParams> {
             sim_params.trace = Some(dir.join(trace));
         }
     }
+    if let Some(sampled) = &mut sim_params.sampled {
+        let dir = sim_path.parent().unwrap_or(std::path::Path::new(""));
+        if sampled.amounts.is_relative() {
+            sampled.amounts = dir.join(&sampled.amounts);
+        }
+        if let Some(senders) = &sampled.senders {
+            if senders.is_relative() {
+                sampled.senders = Some(dir.join(senders));
+            }
+        }
+    }
     Ok(sim_params)
 }
 
@@ -763,6 +834,62 @@ pub async fn get_validated_trace(
         path.display()
     );
     Ok(trace)
+}
+
+/// Reads the files of the `sampled` section: the pool of amounts, which must all be non-zero, and the senders (if
+/// listed), which must be nodes that we control.
+pub async fn get_validated_sampled(
+    clients: &HashMap<PublicKey, Arc<dyn LightningNode>>,
+    nodes_info: &HashMap<PublicKey, NodeInfo>,
+    sampled: &SampledParams,
+) -> anyhow::Result<SampledWorkload> {
+    let path = &sampled.amounts;
+    let mut reader = csv::Reader::from_path(path)
+        .map_err(|e| anyhow!("Could not open amounts {}: {e}", path.display()))?;
+    let mut amounts_msat = Vec::new();
+    for (i, row) in reader.deserialize::<AmountRow>().enumerate() {
+        let line = i + 2;
+        let row = row.map_err(|e| anyhow!("Amounts {} line {line}: {e}", path.display()))?;
+        if row.amount_msat == 0 {
+            anyhow::bail!(
+                "Amounts {} line {line}: amount_msat must be non-zero",
+                path.display()
+            );
+        }
+        amounts_msat.push(row.amount_msat);
+    }
+    log::info!(
+        "Read {} amounts from {}.",
+        amounts_msat.len(),
+        path.display()
+    );
+
+    let senders = match &sampled.senders {
+        Some(path) => {
+            let params = get_validation_params(clients, nodes_info).await?;
+            let mut reader = csv::Reader::from_path(path)
+                .map_err(|e| anyhow!("Could not open senders {}: {e}", path.display()))?;
+            let mut senders = Vec::new();
+            for (i, row) in reader.deserialize::<SenderRow>().enumerate() {
+                let line = i + 2;
+                let row =
+                    row.map_err(|e| anyhow!("Senders {} line {line}: {e}", path.display()))?;
+                let source = params
+                    .source(&row.source, "sampled payment")
+                    .map_err(|e| anyhow!("Senders {} line {line}: {e}", path.display()))?;
+                senders.push(source.pubkey);
+            }
+            log::info!("Read {} senders from {}.", senders.len(), path.display());
+            Some(senders)
+        },
+        None => None,
+    };
+
+    Ok(SampledWorkload {
+        amounts_msat,
+        senders,
+        payments_per_sec: sampled.payments_per_sec,
+    })
 }
 
 /// Builds the node lookups used to validate activity and traces: the nodes we control (`nodes_info`) and every node

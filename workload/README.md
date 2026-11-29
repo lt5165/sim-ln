@@ -60,3 +60,9 @@ at least one usable incoming direction.
 `trace.csv`, `payments.parquet` (the trace with source user, card, merchant, MCC, original timestamp and amount, and an
 `oversize_flag` for payments larger than the sender could send over any single channel at the start),
 `node_roles.csv`, `merchant_map.csv`, `user_map.csv` and `manifest.json` (parameters, input hashes, counts).
+
+For sim-ln's sampled payments (see the main README), the same folder also has `sim_sampled.json` (the same network
+with `"sampled"` instead of the trace, at 2 payments/s across the network: edit `payments_per_sec` to change it),
+`amounts.csv` (every card payment in the window at the fixed BTC price, without clone scaling or noise: the pool that
+payments are drawn from) and `senders.csv` (the leaves that send in the trace). Top-ups and sweeps aren't part of
+sampled payments.

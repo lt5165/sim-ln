@@ -497,6 +497,52 @@ once every payment has been sent and resolved, or at `--total-time`,
 whichever comes first. A trace can't be combined with `activity` or
 `exclude`, but can be combined with `probing`.
 
+### Sampled Payments
+
+A simulated network can also draw its payments from a pool of amounts
+(for example, the amounts of a set of card payments), at a fixed rate
+across the whole network:
+
+```
+{
+  "sim_network": [ ... ],
+  "sampled": {
+    "amounts": "amounts.csv",
+    "senders": "senders.csv",
+    "payments_per_sec": 2.0
+  }
+}
+```
+
+* `amounts`: a CSV with an `amount_msat` column, one non-zero amount
+  per row.
+* `senders` (optional): a CSV with a `source` column listing the nodes
+  that send, by public key or alias. Every node sends if it is not set.
+* `payments_per_sec` (optional, default 2): the average number of
+  payments per second, summed over all senders. Each of the `N` senders
+  sends as a Poisson process at `payments_per_sec / N`, so the network
+  as a whole sends at `payments_per_sec`.
+
+Relative paths are relative to the simulation file's folder. Each
+payment is drawn when it is sent, from the sender's channels as they
+are at that moment:
+
+1. The sender picks one of its channels, weighted by how much it could
+   currently send over it (its balance, capped by the channel's maximum
+   HTLC and in-flight limits).
+2. The amount is drawn uniformly from the pool amounts below that limit.
+3. The receiver is drawn uniformly from the nodes other than the sender
+   that have a channel with more than twice the amount in capacity.
+
+If none of the sender's channels can send the smallest amount, or no
+node can receive the amount drawn, that payment is skipped (logged at
+debug level), so the rate achieved can be a little lower than
+`payments_per_sec`. The chosen channel only bounds the amount: the
+payment is routed as usual, and may go over another channel. The
+simulation runs until `--total-time`. Sampled payments can't be combined
+with `trace`, `activity` or `exclude`, but can be combined with
+`probing`.
+
 ### Converting an LND Graph Snapshot
 
 Instead of writing `sim_network` by hand, you can build it from a

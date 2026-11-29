@@ -28,6 +28,11 @@ Usage (from workload/):
 
 Outputs, in data/processed/workload/<graph name>_<config hash>/:
     sim.json          sim-ln simulation file: the converted network plus "trace": "trace.csv"
+    sim_sampled.json  the same network with sampled payments instead of the trace: "sampled" points at amounts.csv
+                      and senders.csv, at 2 payments/s across the network (edit payments_per_sec to change it)
+    amounts.csv       amount_msat: every card payment in the window at the fixed BTC price, without clone scaling or
+                      noise (the pool that sampled payments draw from)
+    senders.csv       source: the leaves that send, the same as in the trace
     trace.csv         time_secs,source,destination,amount_msat (sorted by time)
     payments.parquet  the trace with its type (card, topup, sweep) and provenance: user, merchant, clone, oversize flag
     node_roles.csv    pubkey, role, total_capacity_sat, degree
@@ -55,6 +60,9 @@ sys.path.insert(0, os.path.join(HERE, ".pylib"))
 import duckdb  # noqa: E402
 
 MSAT_PER_BTC = 100_000_000_000
+# Network-wide rate written to sim_sampled.json. It isn't a parameter, so that it doesn't change the output folder's
+# config hash: edit payments_per_sec in the file instead.
+SAMPLED_PAYMENTS_PER_SEC = 2.0
 
 
 def parse_args(argv=None):
@@ -422,6 +430,19 @@ def main(argv=None):
     )
     with open(os.path.join(out, "sim.json"), "w") as f:
         json.dump({"sim_network": sim_network, "trace": "trace.csv"}, f)
+
+    # Sampled payments: the same network, with every sender drawing from the window's card amounts.
+    con.sql(
+        f"COPY (SELECT greatest(1, round(amount_usd::DOUBLE / {args.btc_usd} * {MSAT_PER_BTC}))::UBIGINT AS amount_msat "
+        f"FROM tx ORDER BY 1) TO '{os.path.join(out, 'amounts.csv')}' (HEADER, DELIMITER ',')"
+    )
+    with open(os.path.join(out, "senders.csv"), "w") as f:
+        f.write("source\n")
+        f.writelines(f"{pk}\n" for pk in sorted(senders))
+    with open(os.path.join(out, "sim_sampled.json"), "w") as f:
+        json.dump({"sim_network": sim_network, "sampled": {
+            "amounts": "amounts.csv", "senders": "senders.csv", "payments_per_sec": SAMPLED_PAYMENTS_PER_SEC,
+        }}, f)
 
     counts = dict(zip(
         ("payments", "oversize", "senders", "receivers", "first_s", "last_s"),

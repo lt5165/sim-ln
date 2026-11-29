@@ -1080,6 +1080,10 @@ impl<T: SimNetwork, C: Clock> LightningNode for SimNode<T, C> {
 
         Ok(Graph { nodes_by_pk })
     }
+
+    async fn list_channels(&self) -> Result<Vec<LocalChannel>, LightningError> {
+        self.local_channels().await
+    }
 }
 
 #[async_trait]

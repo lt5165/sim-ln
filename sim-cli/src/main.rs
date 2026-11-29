@@ -88,6 +88,7 @@ async fn run_simulation(
     match payments {
         Payments::Activity(activities) => sim.run(&activities).await?,
         Payments::Trace(trace) => sim.run_trace(trace).await?,
+        Payments::Sampled(sampled) => sim.run_sampled(sampled).await?,
     }
 
     Ok(())
