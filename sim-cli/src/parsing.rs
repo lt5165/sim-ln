@@ -104,6 +104,9 @@ pub struct Cli {
     /// Only available on a simulated network, and not with --no-results.
     #[clap(long, value_parser = clap::builder::RangedU64ValueParser::<u32>::new().range(1..u32::MAX as u64))]
     pub graph_snapshot_interval: Option<u32>,
+    /// Compress graph snapshots with zstd, writing graph_<time_ms>.json.zst (about 10x smaller).
+    #[clap(long, default_value_t = false, requires = "graph_snapshot_interval")]
+    pub graph_snapshot_zstd: bool,
     /// Run the simulated network on virtual time: time advances instantly to the next event instead of sleeping on the
     /// wall clock, so the run finishes as fast as the CPU allows and is reproducible for a given seed. Only available on
     /// a simulated network, and requires --total-time to bound the run.
@@ -428,6 +431,7 @@ impl TryFrom<&Cli> for SimulationCfg {
             cli.fix_seed,
         )
         .with_min_payment_msat(cli.min_pmt_amt)
+        .with_graph_snapshot_zstd(cli.graph_snapshot_zstd)
         .with_graph_snapshot_interval(
             cli.graph_snapshot_interval
                 .map(|secs| Duration::from_secs(secs.into())),
@@ -548,6 +552,7 @@ pub async fn create_simulation_with_network(
     };
 
     let seed = cfg.seed();
+    let graph_snapshot_zstd = cfg.graph_snapshot_zstd();
     let graph_snapshots = match (cfg.graph_snapshot_interval(), cfg.results_dir()) {
         (Some(interval), Some(results_dir)) => {
             Some((interval, mkdir(results_dir.join("graph_snapshots"))?))
@@ -590,6 +595,7 @@ pub async fn create_simulation_with_network(
             clock.clone(),
             interval,
             dir,
+            graph_snapshot_zstd,
             shutdown_listener.clone(),
         ));
     }

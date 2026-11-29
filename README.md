@@ -548,7 +548,9 @@ with `trace`, `activity` or `exclude`, but can be combined with
 On a simulated network, `--graph-snapshot-interval <secs>` writes the
 state of every channel to `results/graph_snapshots/graph_<time_ms>.json`
 at the start of the run and then every `<secs>` of simulation time (it
-can't be used with `--no-results`):
+can't be used with `--no-results`). With
+`--graph-snapshot-zstd`, snapshots are compressed with zstd and written
+as `graph_<time_ms>.json.zst`, about 10x smaller:
 
 ```
 {"time_ms": 1795104875986,

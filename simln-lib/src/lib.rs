@@ -651,6 +651,8 @@ pub struct SimulationCfg {
     /// How often to write a snapshot of the simulated network's channels, if at all. Snapshots are written to a
     /// `graph_snapshots` folder in the results directory, so they require results to be written.
     graph_snapshot_interval: Option<Duration>,
+    /// Whether to compress graph snapshots with zstd.
+    graph_snapshot_zstd: bool,
 }
 
 impl SimulationCfg {
@@ -669,6 +671,7 @@ impl SimulationCfg {
             write_results,
             seed,
             graph_snapshot_interval: None,
+            graph_snapshot_zstd: false,
         }
     }
 
@@ -677,6 +680,17 @@ impl SimulationCfg {
     pub fn with_graph_snapshot_interval(mut self, interval: Option<Duration>) -> Self {
         self.graph_snapshot_interval = interval;
         self
+    }
+
+    /// Compresses graph snapshots with zstd.
+    pub fn with_graph_snapshot_zstd(mut self, zstd: bool) -> Self {
+        self.graph_snapshot_zstd = zstd;
+        self
+    }
+
+    /// Returns whether graph snapshots are compressed with zstd.
+    pub fn graph_snapshot_zstd(&self) -> bool {
+        self.graph_snapshot_zstd
     }
 
     /// Returns how often to write graph snapshots, if at all.

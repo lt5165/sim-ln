@@ -1465,24 +1465,24 @@ impl GraphSnapshotter {
     }
 }
 
-/// Writes a [GraphSnapshot] of the network to `dir` (as `graph_<time_ms>.json`) once at startup and then every
-/// `interval` on the simulation clock, until `listener` is triggered.
+/// Writes a [GraphSnapshot] of the network to `dir` (as `graph_<time_ms>.json`, or `graph_<time_ms>.json.zst` with
+/// `zstd`) once at startup and then every `interval` on the simulation clock, until `listener` is triggered.
 pub async fn run_graph_snapshots<C: Clock>(
     snapshotter: GraphSnapshotter,
     clock: Arc<C>,
     interval: Duration,
     dir: std::path::PathBuf,
+    zstd: bool,
     listener: Listener,
 ) {
     loop {
         let snapshot = snapshotter.snapshot(clock.as_ref()).await;
-        let path = dir.join(format!("graph_{}.json", snapshot.time_ms));
-        let written = std::fs::File::create(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|f| {
-                serde_json::to_writer(std::io::BufWriter::new(f), &snapshot)
-                    .map_err(|e| e.to_string())
-            });
+        let path = dir.join(format!(
+            "graph_{}.json{}",
+            snapshot.time_ms,
+            if zstd { ".zst" } else { "" }
+        ));
+        let written = write_snapshot(&path, &snapshot, zstd);
         match written {
             Ok(()) => log::debug!(
                 "Wrote a snapshot of {} channels to {}.",
@@ -1497,6 +1497,23 @@ pub async fn run_graph_snapshots<C: Clock>(
             _ = listener.clone() => return,
             _ = clock.sleep(interval) => {},
         }
+    }
+}
+
+/// Writes `snapshot` as JSON to `path`, compressed with zstd if `zstd` is set.
+fn write_snapshot(
+    path: &std::path::Path,
+    snapshot: &GraphSnapshot,
+    zstd: bool,
+) -> Result<(), String> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    if zstd {
+        let mut encoder = zstd::Encoder::new(file, 3).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut encoder, snapshot).map_err(|e| e.to_string())?;
+        encoder.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        serde_json::to_writer(file, snapshot).map_err(|e| e.to_string())
     }
 }
 
