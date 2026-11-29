@@ -543,6 +543,39 @@ simulation runs until `--total-time`. Sampled payments can't be combined
 with `trace`, `activity` or `exclude`, but can be combined with
 `probing`.
 
+### Graph Snapshots
+
+On a simulated network, `--graph-snapshot-interval <secs>` writes the
+state of every channel to `results/graph_snapshots/graph_<time_ms>.json`
+at the start of the run and then every `<secs>` of simulation time (it
+can't be used with `--no-results`):
+
+```
+{"time_ms": 1795104875986,
+ "channels": [
+  {"scid": 123, "capacity_msat": 2000000000,
+   "node_1": {"pubkey": "02..", "base_fee": 1000, "fee_rate_prop": 1, ...,
+              "local_balance_msat": 1500000000, "in_flight_msat": 0},
+   "node_2": {"pubkey": "03..", "base_fee": 0, "fee_rate_prop": 500, ...,
+              "local_balance_msat": 500000000, "in_flight_msat": 0}}]}
+```
+
+* `time_ms`: the simulation clock when the snapshot was taken, in
+  milliseconds since the Unix epoch (virtual time with `--virtual-time`).
+* `node_1` / `node_2`: each side's full channel policy, with the same
+  fields as in `sim_network`, plus `local_balance_msat` (its balance,
+  excluding its outgoing HTLCs) and `in_flight_msat` (the total of its
+  outgoing HTLCs in flight).
+
+Each snapshot is taken at a single moment: HTLCs are added to and
+settled on one channel at a time, under the same lock that the snapshot
+holds while copying, so no payment is counted twice or missed, and every
+channel's balances and in-flight HTLCs add up to its capacity. A payment
+partway along its route shows up as in flight on each hop it has
+reached (each forwarding node locks its own liquidity). Without
+`--latency-ms`, payments resolve instantly, so snapshots rarely catch
+any in flight.
+
 ### Converting an LND Graph Snapshot
 
 Instead of writing `sim_network` by hand, you can build it from a

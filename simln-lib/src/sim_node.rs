@@ -1374,6 +1374,130 @@ impl SimGraph {
             shutdown_signal,
         })
     }
+
+    /// Returns a handle that takes snapshots of the graph's channels, without needing to lock the graph itself.
+    pub fn snapshotter(&self) -> GraphSnapshotter {
+        GraphSnapshotter {
+            channels: Arc::clone(&self.channels),
+        }
+    }
+}
+
+/// The state of every channel in the simulated network at one moment, for analysis (for example, evaluating an attack
+/// against the actual balances). This is internal simulation state that no real node could observe.
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphSnapshot {
+    /// The simulation clock's time when the snapshot was taken, in milliseconds since the Unix epoch.
+    pub time_ms: u64,
+    /// Every channel, sorted by short channel id.
+    pub channels: Vec<ChannelSnapshot>,
+}
+
+/// One channel in a [GraphSnapshot]. For each side, `local_balance_msat + in_flight_msat` summed over both sides
+/// equals `capacity_msat`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelSnapshot {
+    pub scid: u64,
+    pub capacity_msat: u64,
+    pub node_1: ChannelSideSnapshot,
+    pub node_2: ChannelSideSnapshot,
+}
+
+/// One side of a channel in a [GraphSnapshot]: the side's policy (as in the simulation file), its balance, and the
+/// total of the HTLCs it has outgoing on the channel.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelSideSnapshot {
+    #[serde(flatten)]
+    pub policy: ChannelPolicy,
+    /// The side's balance, excluding its outgoing HTLCs that are in flight.
+    pub local_balance_msat: u64,
+    /// The total of the side's outgoing HTLCs that are in flight.
+    pub in_flight_msat: u64,
+}
+
+impl ChannelSideSnapshot {
+    fn new(state: &ChannelState) -> Self {
+        Self {
+            policy: state.policy.clone(),
+            local_balance_msat: state.local_balance_msat,
+            in_flight_msat: state.in_flight_total(),
+        }
+    }
+}
+
+/// Takes snapshots of a [SimGraph]'s channels. See [GraphSnapshotter::snapshot].
+#[derive(Clone)]
+pub struct GraphSnapshotter {
+    channels: Arc<Mutex<HashMap<ShortChannelID, SimulatedChannel>>>,
+}
+
+impl GraphSnapshotter {
+    /// Copies the state of every channel at one moment, which is a consistent snapshot of the network: HTLCs are only
+    /// ever added to, or removed and settled on, one channel at a time while holding the same lock as this, and funds
+    /// never move between channels (each hop's HTLC is the forwarding node's own liquidity). So no payment is counted
+    /// twice or missed, and every channel adds up to its capacity. A payment that is partway along its route shows up
+    /// as in flight on the hops that it has reached (or, while resolving, that have not settled yet).
+    ///
+    /// The time is read from `clock` while the lock is held. The lock is only held while copying.
+    pub async fn snapshot<C: Clock>(&self, clock: &C) -> GraphSnapshot {
+        let (time, mut channels) = {
+            let channels = self.channels.lock().await;
+            let time = clock.now();
+            let copied: Vec<ChannelSnapshot> = channels
+                .values()
+                .map(|c| ChannelSnapshot {
+                    scid: c.short_channel_id.into(),
+                    capacity_msat: c.capacity_msat,
+                    node_1: ChannelSideSnapshot::new(&c.node_1),
+                    node_2: ChannelSideSnapshot::new(&c.node_2),
+                })
+                .collect();
+            (time, copied)
+        };
+        channels.sort_by_key(|c| c.scid);
+        GraphSnapshot {
+            time_ms: time
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            channels,
+        }
+    }
+}
+
+/// Writes a [GraphSnapshot] of the network to `dir` (as `graph_<time_ms>.json`) once at startup and then every
+/// `interval` on the simulation clock, until `listener` is triggered.
+pub async fn run_graph_snapshots<C: Clock>(
+    snapshotter: GraphSnapshotter,
+    clock: Arc<C>,
+    interval: Duration,
+    dir: std::path::PathBuf,
+    listener: Listener,
+) {
+    loop {
+        let snapshot = snapshotter.snapshot(clock.as_ref()).await;
+        let path = dir.join(format!("graph_{}.json", snapshot.time_ms));
+        let written = std::fs::File::create(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                serde_json::to_writer(std::io::BufWriter::new(f), &snapshot)
+                    .map_err(|e| e.to_string())
+            });
+        match written {
+            Ok(()) => log::debug!(
+                "Wrote a snapshot of {} channels to {}.",
+                snapshot.channels.len(),
+                path.display()
+            ),
+            Err(e) => log::error!("Could not write graph snapshot {}: {e}", path.display()),
+        }
+
+        select! {
+            biased;
+            _ = listener.clone() => return,
+            _ = clock.sleep(interval) => {},
+        }
+    }
 }
 
 /// How often simulated nodes' scorers are decayed, in simulation time. Matches LDK's background processor, which calls
@@ -3362,6 +3486,89 @@ mod tests {
             (chan_capacity - amt, amt),
         ];
         assert_eq!(test_kit.channel_balances().await, expected_balances);
+
+        test_kit.shutdown.0.trigger();
+        test_kit.graph.tasks.close();
+        test_kit.graph.tasks.wait().await;
+    }
+
+    /// Tests that a graph snapshot taken while a payment is partway along its route shows it in flight on exactly the
+    /// hops that it has reached, that every channel adds up to its capacity, and that it serializes with the expected
+    /// fields.
+    #[tokio::test]
+    async fn test_graph_snapshot() {
+        let chan_capacity = 500_000_000;
+        let mut test_kit =
+            DispatchPaymentTestKit::new(chan_capacity, vec![], CustomRecords::default()).await;
+        let clock = SimulationClock::new(SystemTime::UNIX_EPOCH + Duration::from_millis(1_234));
+        let snapshotter = test_kit.graph.snapshotter();
+
+        // A settled payment Alice -> Dave moves balances along the whole route.
+        let amt = 20_000;
+        let (route, _) = test_kit
+            .send_test_payment(test_kit.nodes[0], test_kit.nodes[3], amt)
+            .await;
+        let route_total = amt + route.get_total_fees();
+
+        // A second payment that has only reached Carol: HTLCs on Alice -> Bob and Bob -> Carol, not Carol -> Dave.
+        let in_flight = 10_000;
+        {
+            let mut channels = test_kit.graph.channels.lock().await;
+            for (scid, sender) in [(0, test_kit.nodes[0]), (1, test_kit.nodes[1])] {
+                channels
+                    .get_mut(&ShortChannelID::from(scid))
+                    .unwrap()
+                    .add_htlc(
+                        &sender,
+                        PaymentHash([2; 32]),
+                        Htlc {
+                            amount_msat: in_flight,
+                            cltv_expiry: 100,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+
+        let snapshot = snapshotter.snapshot(&clock).await;
+        assert_eq!(snapshot.time_ms, 1_234);
+        assert_eq!(
+            snapshot.channels.iter().map(|c| c.scid).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        for c in &snapshot.channels {
+            assert_eq!(
+                c.node_1.local_balance_msat
+                    + c.node_1.in_flight_msat
+                    + c.node_2.local_balance_msat
+                    + c.node_2.in_flight_msat,
+                c.capacity_msat
+            );
+            assert_eq!(c.node_2.in_flight_msat, 0);
+        }
+        let in_flights: Vec<u64> = snapshot
+            .channels
+            .iter()
+            .map(|c| c.node_1.in_flight_msat)
+            .collect();
+        assert_eq!(in_flights, vec![in_flight, in_flight, 0]);
+        assert_eq!(
+            snapshot.channels[0].node_1.local_balance_msat,
+            chan_capacity - route_total - in_flight
+        );
+        assert_eq!(snapshot.channels[2].node_2.local_balance_msat, amt);
+
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let side = &json["channels"][0]["node_1"];
+        assert_eq!(json["time_ms"], 1_234);
+        assert_eq!(json["channels"][0]["scid"], 0);
+        assert_eq!(json["channels"][0]["capacity_msat"], chan_capacity);
+        assert_eq!(side["pubkey"], test_kit.nodes[0].to_string());
+        assert_eq!(side["in_flight_msat"], in_flight);
+        for field in ["base_fee", "fee_rate_prop", "local_balance_msat"] {
+            assert!(side[field].is_u64(), "missing {field}: {side}");
+        }
 
         test_kit.shutdown.0.trigger();
         test_kit.graph.tasks.close();

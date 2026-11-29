@@ -648,6 +648,9 @@ pub struct SimulationCfg {
     write_results: Option<WriteResults>,
     /// Optional seed for deterministic random number generation.
     seed: Option<u64>,
+    /// How often to write a snapshot of the simulated network's channels, if at all. Snapshots are written to a
+    /// `graph_snapshots` folder in the results directory, so they require results to be written.
+    graph_snapshot_interval: Option<Duration>,
 }
 
 impl SimulationCfg {
@@ -665,7 +668,25 @@ impl SimulationCfg {
             activity_multiplier,
             write_results,
             seed,
+            graph_snapshot_interval: None,
         }
+    }
+
+    /// Writes a snapshot of the simulated network's channels every `interval` of simulation time (see
+    /// [`sim_node::GraphSnapshot`]).
+    pub fn with_graph_snapshot_interval(mut self, interval: Option<Duration>) -> Self {
+        self.graph_snapshot_interval = interval;
+        self
+    }
+
+    /// Returns how often to write graph snapshots, if at all.
+    pub fn graph_snapshot_interval(&self) -> Option<Duration> {
+        self.graph_snapshot_interval
+    }
+
+    /// Returns the directory that results are written to, if results are written.
+    pub fn results_dir(&self) -> Option<&PathBuf> {
+        self.write_results.as_ref().map(|w| &w.results_dir)
     }
 
     /// Sets a minimum payment amount for random activity, below which drawn amounts are redrawn. See

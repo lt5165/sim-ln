@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use simln_lib::clock::SimulationClock;
 use simln_lib::probing::{start_probing, ProbingConfig};
 use simln_lib::sim_node::{
-    ln_node_from_graph, populate_network_graph, run_scorer_decay, ChannelPolicy, CustomRecords,
-    Interceptor, SimGraph, SimNode, SimulatedChannel, SCORER_DECAY_INTERVAL,
+    ln_node_from_graph, populate_network_graph, run_graph_snapshots, run_scorer_decay,
+    ChannelPolicy, CustomRecords, Interceptor, SimGraph, SimNode, SimulatedChannel,
+    SCORER_DECAY_INTERVAL,
 };
 use simln_lib::{
     cln, cln::ClnNode, eclair, eclair::EclairNode, ldk_server, ldk_server::LdkServerNode, lnd,
@@ -98,6 +99,11 @@ pub struct Cli {
     /// samples a Poisson-distributed delay as the HTLC is forwarded, and again as its settle or failure travels back.
     #[clap(long)]
     pub latency_ms: Option<u32>,
+    /// Write a JSON snapshot of every channel's capacity, policies, balances and in-flight HTLCs to
+    /// results/graph_snapshots/graph_<time_ms>.json at the start and then every this many seconds of simulation time.
+    /// Only available on a simulated network, and not with --no-results.
+    #[clap(long, value_parser = clap::builder::RangedU64ValueParser::<u32>::new().range(1..u32::MAX as u64))]
+    pub graph_snapshot_interval: Option<u32>,
     /// Run the simulated network on virtual time: time advances instantly to the next event instead of sleeping on the
     /// wall clock, so the run finishes as fast as the CPU allows and is reproducible for a given seed. Only available on
     /// a simulated network, and requires --total-time to bound the run.
@@ -137,6 +143,19 @@ impl Cli {
             if self.total_time.is_none() {
                 return Err(anyhow!(
                     "Virtual time requires --total-time, otherwise it advances forever"
+                ));
+            }
+        }
+
+        if self.graph_snapshot_interval.is_some() {
+            if sim_params.sim_network.is_empty() {
+                return Err(anyhow!(
+                    "Graph snapshots are only allowed when running on a simulated network"
+                ));
+            }
+            if self.no_results {
+                return Err(anyhow!(
+                    "Graph snapshots are written to the results directory, so they can't be used with --no-results"
                 ));
             }
         }
@@ -408,7 +427,11 @@ impl TryFrom<&Cli> for SimulationCfg {
             },
             cli.fix_seed,
         )
-        .with_min_payment_msat(cli.min_pmt_amt))
+        .with_min_payment_msat(cli.min_pmt_amt)
+        .with_graph_snapshot_interval(
+            cli.graph_snapshot_interval
+                .map(|secs| Duration::from_secs(secs.into())),
+        ))
     }
 }
 
@@ -489,6 +512,7 @@ pub async fn create_simulation_with_network(
         )
         .map_err(|e| SimulationError::SimulatedNetworkError(format!("{:?}", e)))?,
     ));
+    let snapshotter = simulation_graph.lock().await.snapshotter();
 
     // Copy all simulated channels into a read-only routing graph, allowing to pathfind for
     // individual payments without locking the simulation graph (this is a duplication of the channels,
@@ -524,6 +548,13 @@ pub async fn create_simulation_with_network(
     };
 
     let seed = cfg.seed();
+    let graph_snapshots = match (cfg.graph_snapshot_interval(), cfg.results_dir()) {
+        (Some(interval), Some(results_dir)) => {
+            Some((interval, mkdir(results_dir.join("graph_snapshots"))?))
+        },
+        (Some(_), None) => return Err(anyhow!("Graph snapshots require results to be written")),
+        (None, _) => None,
+    };
     let simulation = Simulation::new(
         cfg,
         nodes_dyn,
@@ -546,6 +577,21 @@ pub async fn create_simulation_with_network(
             &tasks,
             shutdown_listener.clone(),
         )?;
+    }
+
+    if let Some((interval, dir)) = graph_snapshots {
+        log::info!(
+            "Writing graph snapshots every {}s to {}.",
+            interval.as_secs(),
+            dir.display()
+        );
+        tasks.spawn(run_graph_snapshots(
+            snapshotter,
+            clock.clone(),
+            interval,
+            dir,
+            shutdown_listener.clone(),
+        ));
     }
 
     // Decay every node's scorer on the simulation clock, as LDK's background processor does, so that what nodes learn
