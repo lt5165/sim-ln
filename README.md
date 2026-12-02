@@ -667,7 +667,10 @@ Only `strategy` is required. If `nodes` is empty or omitted, every node
 in `sim_network` probes. Each node sends at most one probe every
 `interval_secs`, with an amount chosen between `min_amount_msat` and
 `max_amount_msat`, and never has more than `max_locked_msat` locked in
-in-flight probes. When `--fix-seed` is set, probing is deterministic.
+in-flight probes. Each node starts probing after a random offset within
+its first `interval_secs`, so that nodes' probes are spread over time
+rather than all sent at the same instant. When `--fix-seed` is set,
+probing (including these offsets) is deterministic.
 
 ### Inclusions and Limitations
 

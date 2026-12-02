@@ -182,6 +182,32 @@ pub(crate) fn probing_rng(seed: Option<u64>, node: &PublicKey) -> ChaCha8Rng {
     }
 }
 
+/// Returns a node's probing start offset, drawn uniformly from `[0, interval)` to the millisecond. Real nodes start
+/// probing whenever they come online, so their probes are spread across the interval rather than all sent at the same
+/// instant. If a seed is provided, the offset is deterministic, and drawn from its own sequence (salted with the node's
+/// public key and an offset-specific salt) so that it is independent of the node's probing strategy.
+pub(crate) fn probing_start_offset(
+    seed: Option<u64>,
+    node: &PublicKey,
+    interval: Duration,
+) -> Duration {
+    let interval_ms = interval.as_millis() as u64;
+    if interval_ms == 0 {
+        return Duration::ZERO;
+    }
+    let mut rng = match seed {
+        Some(seed) => {
+            let mut hasher = DefaultHasher::new();
+            node.serialize().hash(&mut hasher);
+            seed.hash(&mut hasher);
+            b"probing-start-offset".hash(&mut hasher);
+            ChaCha8Rng::seed_from_u64(hasher.finish())
+        },
+        None => ChaCha8Rng::from_entropy(),
+    };
+    Duration::from_millis(rng.gen_range(0..interval_ms))
+}
+
 /// Returns a random value in the inclusive range `[min, max]`.
 fn random_range(rng: &StdMutex<ChaCha8Rng>, min: u64, max: u64) -> u64 {
     debug_assert!(min <= max);
@@ -621,6 +647,8 @@ pub struct Prober<T: SimNetwork, C: Clock> {
     strategy: Box<dyn ProbingStrategy>,
     /// How often to fire a probe attempt.
     interval: Duration,
+    /// How long to wait before the first interval starts, so that nodes' probes are spread across the interval.
+    start_offset: Duration,
     /// Maximum total millisatoshis that may be locked in in-flight probes at any time.
     max_locked_msat: u64,
     /// Total millisatoshis currently locked in in-flight probes.
@@ -642,11 +670,19 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
             node,
             strategy,
             interval,
+            start_offset: Duration::ZERO,
             max_locked_msat,
             locked_msat: Arc::new(AtomicU64::new(0)),
             stats: Arc::new(ProbeStats::default()),
             event_log: None,
         }
+    }
+
+    /// Waits `start_offset` before the first interval starts, so the node's probes go out at `start_offset +
+    /// interval`, `start_offset + 2 * interval`, and so on.
+    pub fn with_start_offset(mut self, start_offset: Duration) -> Self {
+        self.start_offset = start_offset;
+        self
     }
 
     /// Logs every probe that this prober sends, with the probing node's balance estimates for each channel on the
@@ -671,9 +707,16 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
     pub async fn run(self, tasks: TaskTracker, listener: Listener) {
         let pubkey = self.node.get_info().pubkey;
         log::info!(
-            "Starting background probing for {pubkey} every {:?}.",
-            self.interval
+            "Starting background probing for {pubkey} every {:?}, offset by {:?}.",
+            self.interval,
+            self.start_offset
         );
+
+        select! {
+            biased;
+            _ = listener.clone() => return,
+            _ = self.node.clock.sleep(self.start_offset) => {},
+        }
 
         loop {
             select! {
@@ -916,12 +959,9 @@ pub fn start_probing<T: SimNetwork + 'static, C: Clock + 'static>(
             )),
         };
 
-        let mut prober = Prober::new(
-            node.clone(),
-            strategy,
-            Duration::from_secs(config.interval_secs),
-            config.max_locked_msat,
-        );
+        let interval = Duration::from_secs(config.interval_secs);
+        let mut prober = Prober::new(node.clone(), strategy, interval, config.max_locked_msat)
+            .with_start_offset(probing_start_offset(seed, &pubkey, interval));
         if let Some(event_log) = &event_log {
             prober = prober.with_event_log(event_log.clone());
         }
@@ -1229,6 +1269,64 @@ mod tests {
         assert!(min_liquidity >= 10_000);
 
         network.shutdown().await;
+    }
+
+    /// Tests that a start offset delays every probe by the offset: probes go out at 13s, 23s, ..., not 10s, 20s, ....
+    #[tokio::test(start_paused = true)]
+    async fn test_prober_start_offset() {
+        let network = TestNetwork::new(4, &[(0, 1), (1, 2), (2, 3)], 500_000_000).await;
+        let node = network.node(0);
+        let strategy = RandomWalkStrategy::new(node.clone(), 3, 10_000, 100_000, Some(5));
+        let prober = Prober::new(
+            node,
+            Box::new(strategy),
+            Duration::from_secs(10),
+            DEFAULT_MAX_PROBE_LOCKED_MSAT,
+        )
+        .with_start_offset(Duration::from_secs(3));
+        let stats = prober.stats();
+        network
+            .tasks
+            .spawn(prober.run(network.tasks.clone(), network.shutdown.1.clone()));
+
+        tokio::time::sleep(Duration::from_millis(12_500)).await;
+        assert_eq!(stats.sent.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(stats.sent.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(stats.sent.load(Ordering::SeqCst), 2);
+
+        network.shutdown().await;
+    }
+
+    /// Tests that start offsets fall within the interval, are reproducible for a seed, and spread nodes across the
+    /// interval.
+    #[test]
+    fn test_probing_start_offsets_spread() {
+        let interval = Duration::from_secs(10);
+        let nodes: Vec<PublicKey> = (0..1000).map(|_| get_random_keypair().1).collect();
+        let offsets: Vec<Duration> = nodes
+            .iter()
+            .map(|pk| probing_start_offset(Some(42), pk, interval))
+            .collect();
+
+        assert!(offsets.iter().all(|o| *o < interval));
+        for (pk, offset) in nodes.iter().zip(&offsets) {
+            assert_eq!(probing_start_offset(Some(42), pk, interval), *offset);
+        }
+        // Roughly 100 nodes in each second of the interval.
+        let mut per_second = [0; 10];
+        for o in &offsets {
+            per_second[o.as_secs() as usize] += 1;
+        }
+        assert!(
+            per_second.iter().all(|n| (60..140).contains(n)),
+            "{per_second:?}"
+        );
+        assert_eq!(
+            probing_start_offset(Some(42), &nodes[0], Duration::ZERO),
+            Duration::ZERO
+        );
     }
 
     /// Tests that the prober does not send probes that would exceed its locked-liquidity budget.
