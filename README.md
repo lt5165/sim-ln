@@ -314,6 +314,8 @@ The same directory also contains:
     for failed payments and probes.
   * `hop_count`: the number of channels in the route, for payments and
     probes that had one on a simulated network.
+  * `strategy`: the probing strategy that sent a probe (`high_degree` or
+    `random_walk`). Empty for payments.
 
   `payment_outcome` is written in full, e.g. `IndexFailure(2)` for a
   failure at the channel at hop index 2 of the path. For probes, `Success`
@@ -324,7 +326,8 @@ The same directory also contains:
   (`estimated_min_msat`, `estimated_max_msat`, empty if the scorer has no
   estimate) with the sending node's actual balance (`actual_balance_msat`)
   and the largest HTLC it could actually send (`actual_sendable_msat`).
-  Rows link to the events log by `probe_hash`.
+  Rows link to the events log by `probe_hash`, and `strategy` is the
+  probing strategy that sent the probe.
 
   LDK's scorer keeps two models of each channel, and the log records
   both:
@@ -671,6 +674,29 @@ in-flight probes. Each node starts probing after a random offset within
 its first `interval_secs`, so that nodes' probes are spread over time
 rather than all sent at the same instant. When `--fix-seed` is set,
 probing (including these offsets) is deterministic.
+
+Different nodes can probe with different strategies and settings by
+giving `probing` a list of `groups`, and a `default` for the nodes that
+aren't in any group:
+
+```
+"probing": {
+  "default": "none",
+  "groups": [
+    { "nodes": ["02aa...", "03bb..."],
+      "strategy": { "high_degree": { "top_node_count": 100 } } },
+    { "nodes": ["02cc..."],
+      "strategy": { "random_walk": { "max_hops": 6 } },
+      "interval_secs": 30 }
+  ]
+}
+```
+
+Each group takes the same fields as the single form above and must list
+its `nodes`, and a node can only be in one group. `default` is required:
+`"none"` (nodes that aren't in a group don't probe), or a probing config
+without `nodes` (they all probe with it). The strategy of every probe is
+recorded in the `strategy` column of the events and probe balances logs.
 
 ### Inclusions and Limitations
 

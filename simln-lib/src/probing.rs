@@ -151,6 +151,170 @@ impl ProbingConfig {
     }
 }
 
+impl ProbingStrategyConfig {
+    /// The strategy's name, as written in the simulation file and in the `strategy` column of the logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ProbingStrategyConfig::HighDegree { .. } => "high_degree",
+            ProbingStrategyConfig::RandomWalk { .. } => "random_walk",
+        }
+    }
+}
+
+/// The `probing` section of a simulation file: which nodes probe, and with which strategy and settings.
+///
+/// Two forms are accepted:
+/// - A single [ProbingConfig] (an object with `strategy`): its `nodes` probe with it, or every node if `nodes` is
+///   empty.
+/// - An object with `groups` and `default`. Each group is a [ProbingConfig] that must list its `nodes`, and a node can
+///   only be in one group. `default` applies to every node that isn't in a group: either `"none"` (they don't probe)
+///   or a [ProbingConfig] without `nodes` (they probe with it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct ProbingSetup {
+    /// The settings for nodes that aren't in a group, or `None` if they don't probe.
+    pub default: Option<ProbingConfig>,
+    /// Groups of nodes, each with its own settings.
+    pub groups: Vec<ProbingConfig>,
+}
+
+/// The `default` of a [ProbingSetup] in a simulation file.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProbingDefault {
+    None(String),
+    Probe(ProbingConfig),
+}
+
+/// The grouped form of a [ProbingSetup] in a simulation file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbingGroups {
+    default: Option<serde_json::Value>,
+    #[serde(default)]
+    groups: Vec<ProbingConfig>,
+}
+
+impl TryFrom<serde_json::Value> for ProbingSetup {
+    type Error = String;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        // The single-strategy form.
+        if value.get("strategy").is_some() {
+            let config: ProbingConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            return Ok(if config.nodes.is_empty() {
+                ProbingSetup {
+                    default: Some(config),
+                    groups: vec![],
+                }
+            } else {
+                ProbingSetup {
+                    default: None,
+                    groups: vec![config],
+                }
+            });
+        }
+
+        let parsed: ProbingGroups = serde_json::from_value(value).map_err(|e| {
+            format!(
+                "expected a probing config with \"strategy\", or \"groups\" and \"default\": {e}"
+            )
+        })?;
+        let default = match parsed.default {
+            None => {
+                return Err(
+                    "probing groups need a \"default\" for the nodes that aren't in a group: \
+                            \"none\", or a probing config without \"nodes\""
+                        .to_string(),
+                )
+            },
+            Some(value) => match serde_json::from_value(value).map_err(|e| {
+                format!("probing \"default\" must be \"none\" or a probing config: {e}")
+            })? {
+                ProbingDefault::None(s) if s == "none" => None,
+                ProbingDefault::None(s) => {
+                    return Err(format!(
+                        "probing \"default\" must be \"none\" or a probing config, got \"{s}\""
+                    ))
+                },
+                ProbingDefault::Probe(config) => {
+                    if !config.nodes.is_empty() {
+                        return Err(
+                            "the probing \"default\" applies to every node that isn't in a group, so it can't \
+                             list \"nodes\""
+                                .to_string(),
+                        );
+                    }
+                    Some(config)
+                },
+            },
+        };
+        Ok(ProbingSetup {
+            default,
+            groups: parsed.groups,
+        })
+    }
+}
+
+impl ProbingSetup {
+    /// Validates every group and the default, that every group lists nodes, and that no node is in two groups.
+    pub fn validate(&self) -> Result<(), SimulationError> {
+        let mut seen = std::collections::HashSet::new();
+        for (i, group) in self.groups.iter().enumerate() {
+            group.validate()?;
+            if group.nodes.is_empty() {
+                return Err(SimulationError::ProbingConfigError(format!(
+                    "probing group {i} lists no nodes"
+                )));
+            }
+            for node in &group.nodes {
+                if !seen.insert(*node) {
+                    return Err(SimulationError::ProbingConfigError(format!(
+                        "node {node} is in more than one probing group"
+                    )));
+                }
+            }
+        }
+        if let Some(default) = &self.default {
+            default.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the settings that each node probes with, sorted by public key: the node's group, or the default for
+    /// nodes that aren't in a group. Nodes that don't probe are left out. Every node in a group must be in `nodes`.
+    pub fn assignments<'a>(
+        &'a self,
+        nodes: &[PublicKey],
+    ) -> Result<Vec<(PublicKey, &'a ProbingConfig)>, SimulationError> {
+        let known: std::collections::HashSet<&PublicKey> = nodes.iter().collect();
+        let mut by_node = HashMap::new();
+        for group in &self.groups {
+            for node in &group.nodes {
+                if !known.contains(node) {
+                    return Err(SimulationError::ProbingConfigError(format!(
+                        "probing node {node} not found in simulated network"
+                    )));
+                }
+                by_node.insert(*node, group);
+            }
+        }
+
+        let mut assigned: Vec<(PublicKey, &ProbingConfig)> = nodes
+            .iter()
+            .filter_map(|pk| {
+                by_node
+                    .get(pk)
+                    .copied()
+                    .or(self.default.as_ref())
+                    .map(|config| (*pk, config))
+            })
+            .collect();
+        assigned.sort_by_key(|(pk, _)| *pk);
+        Ok(assigned)
+    }
+}
+
 /// The CLTV expiry delta used for the final hop of probes that are built by hand. This matches the final CLTV delta
 /// used for payments in the simulated network.
 const FINAL_CLTV_EXPIRY_DELTA: u32 = 0;
@@ -164,6 +328,9 @@ pub const DEFAULT_LIQUIDITY_LIMIT_MULTIPLIER: u64 = 3;
 pub trait ProbingStrategy: Send + Sync {
     /// Returns the next path to probe, or `None` to skip this tick.
     async fn next_probe(&self) -> Option<Path>;
+
+    /// The strategy's name, as written in the `strategy` column of the logs.
+    fn name(&self) -> &'static str;
 }
 
 /// Creates the RNG used by a node's probing strategy. If a seed is provided, it is salted with the node's public key
@@ -337,6 +504,10 @@ impl<T: SimNetwork, C: Clock> HighDegreeStrategy<T, C> {
 
 #[async_trait]
 impl<T: SimNetwork, C: Clock> ProbingStrategy for HighDegreeStrategy<T, C> {
+    fn name(&self) -> &'static str {
+        "high_degree"
+    }
+
     async fn next_probe(&self) -> Option<Path> {
         let final_node = PublicKey::try_from(self.next_target()?).ok()?;
         let amount_msat = random_range(&self.rng, self.min_amount_msat, self.max_amount_msat);
@@ -618,6 +789,10 @@ impl<T: SimNetwork, C: Clock> RandomWalkStrategy<T, C> {
 
 #[async_trait]
 impl<T: SimNetwork, C: Clock> ProbingStrategy for RandomWalkStrategy<T, C> {
+    fn name(&self) -> &'static str {
+        "random_walk"
+    }
+
     async fn next_probe(&self) -> Option<Path> {
         let target_hops = random_range(&self.rng, 2, self.max_hops as u64) as usize;
         let amount_msat = random_range(&self.rng, self.min_amount_msat, self.max_amount_msat);
@@ -751,6 +926,7 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
             let stats = self.stats.clone();
             let listener = listener.clone();
             let event_log = self.event_log.clone();
+            let strategy = self.strategy.name();
             tasks.spawn(async move {
                 let result = node.probe(path.clone(), listener).await;
                 locked_msat.fetch_sub(amount_msat, Ordering::SeqCst);
@@ -784,7 +960,7 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
                 }
 
                 if let Some(event_log) = event_log {
-                    if let Err(e) = record_probe(&node, &path, &probe, &event_log).await {
+                    if let Err(e) = record_probe(&node, &path, &probe, strategy, &event_log).await {
                         log::error!("Could not log probe from {pubkey}: {e}");
                     }
                 }
@@ -817,10 +993,11 @@ async fn record_probe<T: SimNetwork, C: Clock>(
     node: &SimNode<T, C>,
     path: &Path,
     probe: &ProbeResult,
+    strategy: &'static str,
     event_log: &EventLog,
 ) -> Result<(), SimulationError> {
     let observer = node.get_info().pubkey;
-    event_log.log_probe(observer, path, probe)?;
+    event_log.log_probe(observer, path, probe, strategy)?;
 
     let time = node.clock.now();
 
@@ -894,6 +1071,7 @@ async fn record_probe<T: SimNetwork, C: Clock>(
             hist_success_prob: estimate.hist_success_prob,
             hist_min_buckets: estimate.hist_min_buckets,
             hist_max_buckets: estimate.hist_max_buckets,
+            strategy,
         })?;
 
         from_node = hop.pubkey;
@@ -913,29 +1091,29 @@ fn fmt_path(path: &Path) -> String {
 /// Starts background probing on the simulated nodes described in `config`, spawning a [`Prober`] for each on `tasks`.
 /// The probers run until `listener` is triggered. If `seed` is provided, probe selection is deterministic.
 pub fn start_probing<T: SimNetwork + 'static, C: Clock + 'static>(
-    config: &ProbingConfig,
+    setup: &ProbingSetup,
     nodes: &HashMap<PublicKey, Arc<SimNode<T, C>>>,
     seed: Option<u64>,
     event_log: Option<Arc<EventLog>>,
     tasks: &TaskTracker,
     listener: Listener,
 ) -> Result<(), SimulationError> {
-    config.validate()?;
+    setup.validate()?;
 
-    let probing_nodes: Vec<PublicKey> = if config.nodes.is_empty() {
-        let mut all: Vec<PublicKey> = nodes.keys().copied().collect();
-        all.sort();
-        all
-    } else {
-        config.nodes.clone()
-    };
+    let all_nodes: Vec<PublicKey> = nodes.keys().copied().collect();
+    let assignments = setup.assignments(&all_nodes)?;
+    let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for (_, config) in &assignments {
+        *counts.entry(config.strategy.name()).or_default() += 1;
+    }
+    log::info!(
+        "Background probing on {} of {} nodes: {counts:?}.",
+        assignments.len(),
+        all_nodes.len()
+    );
 
-    for pubkey in probing_nodes {
-        let node = nodes.get(&pubkey).ok_or_else(|| {
-            SimulationError::ProbingConfigError(format!(
-                "probing node {pubkey} not found in simulated network"
-            ))
-        })?;
+    for (pubkey, config) in assignments {
+        let node = &nodes[&pubkey];
 
         let strategy: Box<dyn ProbingStrategy> = match config.strategy {
             ProbingStrategyConfig::HighDegree { top_node_count } => {
@@ -1413,6 +1591,125 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    fn setup(json: &str) -> Result<ProbingSetup, String> {
+        serde_json::from_str::<ProbingSetup>(json).map_err(|e| e.to_string())
+    }
+
+    /// Tests that the single-strategy form still works: without nodes every node probes, with nodes only they do.
+    #[test]
+    fn test_probing_setup_single_strategy() {
+        let nodes: Vec<PublicKey> = (0..3).map(|_| get_random_keypair().1).collect();
+
+        let all = setup(r#"{"strategy": {"random_walk": {"max_hops": 4}}}"#).unwrap();
+        all.validate().unwrap();
+        let assigned = all.assignments(&nodes).unwrap();
+        assert_eq!(assigned.len(), 3);
+        assert!(assigned
+            .iter()
+            .all(|(_, c)| c.strategy.name() == "random_walk"));
+
+        let some = setup(&format!(
+            r#"{{"strategy": {{"high_degree": {{"top_node_count": 5}}}}, "nodes": ["{}"]}}"#,
+            nodes[1]
+        ))
+        .unwrap();
+        some.validate().unwrap();
+        let assigned = some.assignments(&nodes).unwrap();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].0, nodes[1]);
+    }
+
+    /// Tests groups with a default: listed nodes use their group's settings, everyone else the default, or nothing.
+    #[test]
+    fn test_probing_setup_groups() {
+        let nodes: Vec<PublicKey> = (0..4).map(|_| get_random_keypair().1).collect();
+        let groups = format!(
+            r#"[
+                {{"nodes": ["{}", "{}"], "strategy": {{"high_degree": {{"top_node_count": 5}}}}}},
+                {{"nodes": ["{}"], "strategy": {{"random_walk": {{"max_hops": 6}}}}, "interval_secs": 30}}
+            ]"#,
+            nodes[0], nodes[1], nodes[2]
+        );
+
+        let with_default = setup(&format!(
+            r#"{{"default": {{"strategy": {{"random_walk": {{"max_hops": 3}}}}}}, "groups": {groups}}}"#
+        ))
+        .unwrap();
+        with_default.validate().unwrap();
+        let assigned: HashMap<PublicKey, &ProbingConfig> = with_default
+            .assignments(&nodes)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(assigned.len(), 4);
+        assert_eq!(assigned[&nodes[0]].strategy.name(), "high_degree");
+        assert_eq!(assigned[&nodes[1]].strategy.name(), "high_degree");
+        assert_eq!(assigned[&nodes[2]].interval_secs, 30);
+        assert_eq!(
+            assigned[&nodes[3]].strategy,
+            ProbingStrategyConfig::RandomWalk { max_hops: 3 }
+        );
+
+        let none = setup(&format!(r#"{{"default": "none", "groups": {groups}}}"#)).unwrap();
+        none.validate().unwrap();
+        let assigned = none.assignments(&nodes).unwrap();
+        assert_eq!(assigned.len(), 3);
+        assert!(!assigned.iter().any(|(pk, _)| *pk == nodes[3]));
+
+        // A node in a group must be in the network.
+        let unknown = setup(&format!(
+            r#"{{"default": "none", "groups": [{{"nodes": ["{}"], "strategy": {{"random_walk": {{"max_hops": 3}}}}}}]}}"#,
+            get_random_keypair().1
+        ))
+        .unwrap();
+        assert!(unknown.assignments(&nodes).is_err());
+    }
+
+    /// Tests the ways that a grouped probing section can be wrong.
+    #[test]
+    fn test_probing_setup_errors() {
+        let pk = get_random_keypair().1;
+        let rw = r#"{"random_walk": {"max_hops": 3}}"#;
+
+        // No default.
+        assert!(setup(&format!(
+            r#"{{"groups": [{{"nodes": ["{pk}"], "strategy": {rw}}}]}}"#
+        ))
+        .unwrap_err()
+        .contains("default"));
+        // A default that isn't "none" or a config.
+        assert!(setup(r#"{"default": "all", "groups": []}"#).is_err());
+        // A default that lists nodes.
+        assert!(setup(&format!(
+            r#"{{"default": {{"nodes": ["{pk}"], "strategy": {rw}}}, "groups": []}}"#
+        ))
+        .is_err());
+        // Unknown fields.
+        assert!(setup(r#"{"default": "none", "group": []}"#).is_err());
+
+        // A group without nodes, and a node in two groups.
+        let empty = setup(&format!(
+            r#"{{"default": "none", "groups": [{{"strategy": {rw}}}]}}"#
+        ))
+        .unwrap();
+        assert!(empty.validate().is_err());
+        let twice = setup(&format!(
+            r#"{{"default": "none", "groups": [{{"nodes": ["{pk}"], "strategy": {rw}}}, {{"nodes": ["{pk}"], "strategy": {rw}}}]}}"#
+        ))
+        .unwrap();
+        assert!(twice
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("more than one"));
+        // Invalid settings in a group.
+        let bad = setup(&format!(
+            r#"{{"default": "none", "groups": [{{"nodes": ["{pk}"], "strategy": {rw}, "interval_secs": 0}}]}}"#
+        ))
+        .unwrap();
+        assert!(bad.validate().is_err());
+    }
+
     /// Tests that probing can't be started on a node that isn't in the simulated network.
     #[tokio::test]
     async fn test_start_probing_rejects_unknown_node() {
@@ -1420,8 +1717,12 @@ mod tests {
 
         let mut config = ProbingConfig::new(ProbingStrategyConfig::RandomWalk { max_hops: 3 });
         config.nodes = vec![get_random_keypair().1];
+        let setup = ProbingSetup {
+            default: None,
+            groups: vec![config],
+        };
         assert!(start_probing(
-            &config,
+            &setup,
             &network.nodes,
             None,
             None,
@@ -1455,7 +1756,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(probe.result.payment_outcome, PaymentOutcome::Success);
-        record_probe(&node, &path, &probe, &event_log)
+        record_probe(&node, &path, &probe, "random_walk", &event_log)
             .await
             .unwrap();
         event_log.flush().unwrap();
@@ -1465,6 +1766,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(&events[0][0], "probe");
         assert_eq!(&events[0][2], network.pubkeys[3].to_string());
+        assert_eq!(&events[0][12], "3");
+        assert_eq!(&events[0][13], "random_walk");
 
         let mut balances = csv::Reader::from_path(dir.path().join("probe_balances_0.csv")).unwrap();
         let headers = balances.headers().unwrap().clone();
@@ -1472,6 +1775,7 @@ mod tests {
         let rows: Vec<csv::StringRecord> = balances.records().map(|r| r.unwrap()).collect();
         assert_eq!(rows.len(), 3);
 
+        assert!(rows.iter().all(|r| &r[column("strategy")] == "random_walk"));
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row[column("hop_index")], i.to_string());
             assert_eq!(row[column("scid")], i.to_string());

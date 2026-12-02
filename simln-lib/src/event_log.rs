@@ -62,6 +62,8 @@ pub struct EventRecord {
     pub fee_msat: Option<u64>,
     /// The number of hops (channels) in the route, for payments and probes that had one on the simulated network.
     pub hop_count: Option<usize>,
+    /// The probing strategy that sent a probe (e.g. `high_degree`). Empty for payments.
+    pub strategy: Option<&'static str>,
 }
 
 impl EventRecord {
@@ -89,6 +91,7 @@ impl EventRecord {
             failure_detail: failure.map(|f| f.detail.clone()),
             fee_msat: result.fee_msat,
             hop_count: result.hop_count,
+            strategy: None,
         }
     }
 }
@@ -145,6 +148,8 @@ pub struct ProbeBalanceRecord {
     /// The scorer's historical model of the channel's upper liquidity bound, in the same form as `hist_min_buckets`.
     #[serde(serialize_with = "serialize_buckets")]
     pub hist_max_buckets: Option<[u16; 32]>,
+    /// The probing strategy that sent the probe (e.g. `high_degree`).
+    pub strategy: &'static str,
 }
 
 /// Writes historical buckets as a single space-separated field, or an empty field if there are none.
@@ -265,6 +270,7 @@ impl EventLog {
         source: PublicKey,
         path: &Path,
         probe: &ProbeResult,
+        strategy: &'static str,
     ) -> Result<(), SimulationError> {
         let destination = match path.hops.last() {
             Some(hop) => hop.pubkey,
@@ -281,6 +287,7 @@ impl EventLog {
             &probe.result,
         );
         record.hop_count = Some(path.hops.len());
+        record.strategy = Some(strategy);
         self.log_event(&record)
     }
 
@@ -386,12 +393,13 @@ mod tests {
                 "failure_reason",
                 "failure_detail",
                 "fee_msat",
-                "hop_count"
+                "hop_count",
+                "strategy"
             ]
         );
         assert_eq!(rows[1][0], "payment");
         assert_eq!(rows[1][7], "Success");
-        assert_eq!(rows[1][8..], ["", "", "", "1234", "3"]);
+        assert_eq!(rows[1][8..], ["", "", "", "1234", "3", ""]);
         assert_eq!(rows[2][0], "probe");
         assert_eq!(rows[2][7], "IndexFailure(2)");
         assert_eq!(rows[2][8], "42");

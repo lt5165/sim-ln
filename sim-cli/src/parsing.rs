@@ -4,7 +4,7 @@ use clap::{builder::TypedValueParser, Parser};
 use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 use simln_lib::clock::SimulationClock;
-use simln_lib::probing::{start_probing, ProbingConfig};
+use simln_lib::probing::{start_probing, ProbingSetup};
 use simln_lib::sim_node::{
     ln_node_from_graph, populate_network_graph, run_graph_snapshots, run_scorer_decay,
     ChannelPolicy, CustomRecords, Interceptor, SimGraph, SimNode, SimulatedChannel,
@@ -247,7 +247,7 @@ pub struct SimParams {
     pub exclude: Vec<PublicKey>,
     /// Optional background probing configuration, only available on a simulated network.
     #[serde(default)]
-    pub probing: Option<ProbingConfig>,
+    pub probing: Option<ProbingSetup>,
     /// Optional path to a CSV trace of payments to replay (`time_secs,source,destination,amount_msat`), relative to
     /// the simulation file's folder. Only available on a simulated network, and not with `activity` or `exclude`.
     #[serde(default)]
