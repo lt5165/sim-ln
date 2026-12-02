@@ -231,6 +231,7 @@ impl LightningNode for ClnNode {
                             payment_outcome,
                             failure: None,
                             fee_msat: None,
+                            hop_count: None,
                         });
                     }
                 },

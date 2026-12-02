@@ -60,6 +60,8 @@ pub struct EventRecord {
     /// The routing fees paid on top of `amount_msat`, for a successful payment on the simulated network. Empty for
     /// failed payments and probes.
     pub fee_msat: Option<u64>,
+    /// The number of hops (channels) in the route, for payments and probes that had one on the simulated network.
+    pub hop_count: Option<usize>,
 }
 
 impl EventRecord {
@@ -86,6 +88,7 @@ impl EventRecord {
             failure_reason: failure.map(|f| f.reason.clone()),
             failure_detail: failure.map(|f| f.detail.clone()),
             fee_msat: result.fee_msat,
+            hop_count: result.hop_count,
         }
     }
 }
@@ -268,7 +271,7 @@ impl EventLog {
             None => return Ok(()),
         };
 
-        self.log_event(&EventRecord::new(
+        let mut record = EventRecord::new(
             EventKind::Probe,
             source,
             destination,
@@ -276,7 +279,9 @@ impl EventLog {
             Some(probe.payment_hash),
             probe.dispatch_time,
             &probe.result,
-        ))
+        );
+        record.hop_count = Some(path.hops.len());
+        self.log_event(&record)
     }
 
     /// Writes a row to the probe balances log.
@@ -339,6 +344,7 @@ mod tests {
                 payment_outcome: PaymentOutcome::Success,
                 failure: None,
                 fee_msat: Some(1_234),
+                hop_count: Some(3),
             },
         ))
         .unwrap();
@@ -358,6 +364,7 @@ mod tests {
                     detail: "InsufficientBalance: amount: 2000 > balance: 10".to_string(),
                 }),
                 fee_msat: None,
+                hop_count: None,
             },
         ))
         .unwrap();
@@ -378,17 +385,19 @@ mod tests {
                 "failed_scid",
                 "failure_reason",
                 "failure_detail",
-                "fee_msat"
+                "fee_msat",
+                "hop_count"
             ]
         );
         assert_eq!(rows[1][0], "payment");
         assert_eq!(rows[1][7], "Success");
-        assert_eq!(rows[1][8..], ["", "", "", "1234"]);
+        assert_eq!(rows[1][8..], ["", "", "", "1234", "3"]);
         assert_eq!(rows[2][0], "probe");
         assert_eq!(rows[2][7], "IndexFailure(2)");
         assert_eq!(rows[2][8], "42");
         assert_eq!(rows[2][9], "InsufficientBalance");
         assert_eq!(rows[2][11], "");
+        assert_eq!(rows[2][12], "");
 
         // No probe balances were logged, so there should be no balances file.
         assert!(!dir.path().join("probe_balances_1700000000.csv").exists());

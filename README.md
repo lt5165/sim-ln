@@ -312,6 +312,8 @@ The same directory also contains:
   * `fee_msat`: the routing fees that the sender paid on top of
     `amount_msat`, for a successful payment on a simulated network. Empty
     for failed payments and probes.
+  * `hop_count`: the number of channels in the route, for payments and
+    probes that had one on a simulated network.
 
   `payment_outcome` is written in full, e.g. `IndexFailure(2)` for a
   failure at the channel at hop index 2 of the path. For probes, `Success`

@@ -954,6 +954,7 @@ impl<T: SimNetwork, C: Clock> LightningNode for SimNode<T, C> {
                     payment_outcome: PaymentOutcome::RouteNotFound,
                     failure: None,
                     fee_msat: None,
+                    hop_count: None,
                 })) {
                     log::error!("Could not send payment result: {:?}.", e);
                 }
@@ -1021,6 +1022,7 @@ impl<T: SimNetwork, C: Clock> LightningNode for SimNode<T, C> {
                             };
                             match &in_flight.path {
                                 Some(path) => {
+                                    payment_result.hop_count = Some(path.hops.len());
                                     let mut scorer = self.scorer.write().map_err(|e| {
                                         LightningError::TrackPaymentError(format!("scorer lock poisoned: {e}"))
                                     })?;
@@ -1671,6 +1673,7 @@ impl SimNetwork for SimGraph {
                     payment_outcome: PaymentOutcome::RouteNotFound,
                     failure: None,
                     fee_msat: None,
+                    hop_count: None,
                 })) {
                     log::error!("Could not send payment result: {:?}.", e);
                 }
@@ -1707,6 +1710,7 @@ impl SimNetwork for SimGraph {
                 payment_outcome: PaymentOutcome::RouteNotFound,
                 failure: None,
                 fee_msat: None,
+                hop_count: None,
             })) {
                 log::error!("Could not send probe result: {:?}.", e);
             }
@@ -2065,6 +2069,7 @@ async fn propagate_payment(request: PropagatePaymentRequest) {
                 payment_outcome: PaymentOutcome::Success,
                 failure: None,
                 fee_msat: None,
+                hop_count: None,
             }
         },
         Ok(Err((fail_idx, fwd_err))) => {
@@ -2110,6 +2115,7 @@ async fn propagate_payment(request: PropagatePaymentRequest) {
                 payment_outcome: PaymentOutcome::IndexFailure(failed_index),
                 failure: Some(failure),
                 fee_msat: None,
+                hop_count: None,
             }
         },
         Err(critical_err) => {
@@ -2123,6 +2129,7 @@ async fn propagate_payment(request: PropagatePaymentRequest) {
                 payment_outcome: PaymentOutcome::Unknown,
                 failure: None,
                 fee_msat: None,
+                hop_count: None,
             }
         },
     };
@@ -2836,6 +2843,7 @@ mod tests {
                             payment_outcome: PaymentOutcome::Success,
                             failure: None,
                             fee_msat: None,
+                            hop_count: None,
                         }
                     } else if receiver == dest_2 {
                         PaymentResult {
@@ -2843,6 +2851,7 @@ mod tests {
                             payment_outcome: PaymentOutcome::InsufficientBalance,
                             failure: None,
                             fee_msat: None,
+                            hop_count: None,
                         }
                     } else {
                         panic!("unknown mocked receiver");

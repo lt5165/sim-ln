@@ -199,6 +199,7 @@ impl LightningNode for EclairNode {
                             payment_outcome,
                             failure: None,
                             fee_msat: None,
+                            hop_count: None,
                         });
                     }
                 },

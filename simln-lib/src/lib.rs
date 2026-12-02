@@ -455,6 +455,10 @@ pub struct PaymentResult {
     /// network provides this. Not included in the payment results CSV, to keep its format unchanged.
     #[serde(skip)]
     pub fee_msat: Option<u64>,
+    /// The number of hops (channels) in the route that the payment was sent over, when it had one. Only the simulated
+    /// network provides this. Not included in the payment results CSV, to keep its format unchanged.
+    #[serde(skip)]
+    pub hop_count: Option<usize>,
 }
 
 /// Details of where and why an HTLC failed in the simulated network.
@@ -479,6 +483,7 @@ impl PaymentResult {
             payment_outcome: PaymentOutcome::NotDispatched,
             failure: None,
             fee_msat: None,
+            hop_count: None,
         }
     }
 
@@ -491,6 +496,7 @@ impl PaymentResult {
             payment_outcome: PaymentOutcome::TrackPaymentFailed,
             failure: None,
             fee_msat: None,
+            hop_count: None,
         }
     }
 }
@@ -2505,6 +2511,7 @@ mod tests {
                 payment_outcome: crate::PaymentOutcome::Success,
                 failure: None,
                 fee_msat: None,
+                hop_count: None,
             })
         });
 
