@@ -28,10 +28,11 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bitcoin::secp256k1::PublicKey;
-use lightning::routing::gossip::NodeId;
+use lightning::routing::gossip::{ChannelUpdateInfo, NodeId, ReadOnlyNetworkGraph};
 use lightning::routing::router::{Path, RouteHop, MAX_PATH_LENGTH_ESTIMATE};
 use lightning::routing::scoring::ProbabilisticScoringFeeParameters;
 use lightning::types::features::{ChannelFeatures, NodeFeatures};
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -40,8 +41,10 @@ use tokio_util::task::TaskTracker;
 use triggered::Listener;
 
 use crate::clock::Clock;
-use crate::event_log::{EventLog, ProbeBalanceRecord};
-use crate::sim_node::{find_payment_route_with_params, ProbeResult, SimNetwork, SimNode};
+use crate::event_log::{BdaBalanceRecord, EventLog, ProbeBalanceRecord};
+use crate::sim_node::{
+    find_payment_route_with_params, LocalChannel, ProbeResult, SimNetwork, SimNode,
+};
 use crate::{LightningNode, PaymentOutcome, SimulationError};
 
 /// Default interval between probe attempts, in seconds. Matches LDK Node.
@@ -63,6 +66,53 @@ pub enum ProbingStrategyConfig {
     HighDegree { top_node_count: usize },
     /// Use [`RandomWalkStrategy`], with paths of at most `max_hops` hops.
     RandomWalk { max_hops: usize },
+    /// Use [`BalanceDiscoveryStrategy`]: measure channel balances by binary search with probes, reading where each
+    /// probe failed from its error (the error-message "oracle" balance discovery attack).
+    BalanceDiscovery {
+        /// The most hops from the probing node to the start of a target channel. 1 only targets channels that start
+        /// at one of the node's peers (the 2-hop setup of the attack in the literature).
+        #[serde(default = "default_bda_max_hops_to_target")]
+        max_hops_to_target: usize,
+        /// A search stops once the balance is known to within this many msat.
+        #[serde(default = "default_bda_precision_msat")]
+        precision_msat: u64,
+        /// The most channels that are searched at the same time.
+        #[serde(default = "default_bda_max_concurrent_searches")]
+        max_concurrent_searches: usize,
+        /// A search is abandoned after this many probes that say nothing about the target channel (e.g. a failure at
+        /// an earlier hop).
+        #[serde(default = "default_bda_max_inconclusive")]
+        max_inconclusive: u32,
+        /// Re-measure a channel by first checking whether its last measurement still holds (two probes), instead of
+        /// searching from scratch. Off by default, which is the attack as published.
+        #[serde(default)]
+        incremental: bool,
+    },
+}
+
+/// Default for [`ProbingStrategyConfig::BalanceDiscovery`]'s `max_hops_to_target`.
+pub const DEFAULT_BDA_MAX_HOPS_TO_TARGET: usize = 1;
+/// Default for [`ProbingStrategyConfig::BalanceDiscovery`]'s `precision_msat`: 1 sat.
+pub const DEFAULT_BDA_PRECISION_MSAT: u64 = 1_000;
+/// Default for [`ProbingStrategyConfig::BalanceDiscovery`]'s `max_concurrent_searches`.
+pub const DEFAULT_BDA_MAX_CONCURRENT_SEARCHES: usize = 100;
+/// Default for [`ProbingStrategyConfig::BalanceDiscovery`]'s `max_inconclusive`.
+pub const DEFAULT_BDA_MAX_INCONCLUSIVE: u32 = 3;
+
+fn default_bda_max_hops_to_target() -> usize {
+    DEFAULT_BDA_MAX_HOPS_TO_TARGET
+}
+
+fn default_bda_precision_msat() -> u64 {
+    DEFAULT_BDA_PRECISION_MSAT
+}
+
+fn default_bda_max_concurrent_searches() -> usize {
+    DEFAULT_BDA_MAX_CONCURRENT_SEARCHES
+}
+
+fn default_bda_max_inconclusive() -> u32 {
+    DEFAULT_BDA_MAX_INCONCLUSIVE
 }
 
 /// Configuration for background probing in a simulated network, read from the `probing` section of a simulation file.
@@ -77,6 +127,10 @@ pub struct ProbingConfig {
     /// The interval between probe attempts for each probing node.
     #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
+    /// The interval between probe attempts in milliseconds, for intervals shorter than a second. If set, it is used
+    /// instead of `interval_secs`.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
     /// The maximum amount that may be locked in each node's in-flight probes at any time.
     #[serde(default = "default_max_locked_msat")]
     pub max_locked_msat: u64,
@@ -122,6 +176,7 @@ impl ProbingConfig {
             strategy,
             nodes: vec![],
             interval_secs: DEFAULT_PROBING_INTERVAL_SECS,
+            interval_ms: None,
             max_locked_msat: DEFAULT_MAX_PROBE_LOCKED_MSAT,
             min_amount_msat: DEFAULT_MIN_PROBE_AMOUNT_MSAT,
             max_amount_msat: DEFAULT_MAX_PROBE_AMOUNT_MSAT,
@@ -137,6 +192,9 @@ impl ProbingConfig {
         if self.interval_secs == 0 {
             return err("interval_secs must be at least 1");
         }
+        if self.interval_ms == Some(0) {
+            return err("interval_ms must be at least 1");
+        }
         if self.min_amount_msat == 0 {
             return err("min_amount_msat must be greater than 0");
         }
@@ -146,8 +204,41 @@ impl ProbingConfig {
         if let ProbingStrategyConfig::HighDegree { top_node_count: 0 } = self.strategy {
             return err("top_node_count must be at least 1");
         }
+        if let ProbingStrategyConfig::BalanceDiscovery {
+            max_hops_to_target,
+            precision_msat,
+            max_concurrent_searches,
+            max_inconclusive,
+            ..
+        } = self.strategy
+        {
+            // The target channel adds one more hop to the path.
+            if max_hops_to_target == 0 || max_hops_to_target >= MAX_PATH_LENGTH_ESTIMATE as usize {
+                return err(&format!(
+                    "max_hops_to_target must be between 1 and {}",
+                    MAX_PATH_LENGTH_ESTIMATE - 1
+                ));
+            }
+            if precision_msat == 0 {
+                return err("precision_msat must be at least 1");
+            }
+            if max_concurrent_searches == 0 {
+                return err("max_concurrent_searches must be at least 1");
+            }
+            if max_inconclusive == 0 {
+                return err("max_inconclusive must be at least 1");
+            }
+        }
 
         Ok(())
+    }
+
+    /// The interval between probe attempts: `interval_ms` if set, otherwise `interval_secs`.
+    pub fn interval(&self) -> Duration {
+        match self.interval_ms {
+            Some(ms) => Duration::from_millis(ms),
+            None => Duration::from_secs(self.interval_secs),
+        }
     }
 }
 
@@ -157,6 +248,7 @@ impl ProbingStrategyConfig {
         match self {
             ProbingStrategyConfig::HighDegree { .. } => "high_degree",
             ProbingStrategyConfig::RandomWalk { .. } => "random_walk",
+            ProbingStrategyConfig::BalanceDiscovery { .. } => "balance_discovery",
         }
     }
 }
@@ -331,6 +423,11 @@ pub trait ProbingStrategy: Send + Sync {
 
     /// The strategy's name, as written in the `strategy` column of the logs.
     fn name(&self) -> &'static str;
+
+    /// Called once for every path returned by [`ProbingStrategy::next_probe`], when its outcome is known: with the
+    /// probe's result once it resolves, or `None` if it was never sent (over the locked-liquidity budget) or never
+    /// resolved (the simulation shut down). Strategies that don't adapt to results can ignore it.
+    async fn on_probe_result(&self, _path: &Path, _result: Option<&ProbeResult>) {}
 }
 
 /// Creates the RNG used by a node's probing strategy. If a seed is provided, it is salted with the node's public key
@@ -695,96 +792,124 @@ impl<T: SimNetwork, C: Clock> RandomWalkStrategy<T, C> {
             return None;
         }
 
-        // Assemble hops backwards so each hop's proportional fee is computed on the amount it actually forwards.
-        let mut hops = Vec::with_capacity(route.len());
-        let mut forwarded = amount_msat;
-        let last = route.len() - 1;
-
-        // Resolve (node_features, channel_features) for a hop. The simulated network does not have node announcements,
-        // so node features fall back to empty. All channels in the simulated network are announced.
-        let hop_features =
-            |node_id: &NodeId, via_scid: u64| -> Option<(NodeFeatures, ChannelFeatures)> {
-                let node_features = graph
-                    .node(node_id)
-                    .and_then(|n| n.announcement_info.as_ref().map(|a| a.features().clone()))
-                    .unwrap_or_else(NodeFeatures::empty);
-                let channel_features = graph.channel(via_scid)?.features.clone();
-                Some((node_features, channel_features))
-            };
-
-        // Final hop: fee_msat carries the delivery amount; cltv_expiry_delta carries the destination's final CLTV
-        // (matching LDK's shifted-by-one RouteHop convention).
-        {
-            let (node_id, via_scid, pubkey) = route[last];
-            let (node_features, channel_features) = hop_features(&node_id, via_scid)?;
-            hops.push(RouteHop {
-                pubkey,
-                node_features,
-                short_channel_id: via_scid,
-                channel_features,
-                fee_msat: amount_msat,
-                cltv_expiry_delta: FINAL_CLTV_EXPIRY_DELTA,
-                maybe_announced_channel: true,
-            });
-        }
-
-        // Non-final hops, from second-to-last back to first.
-        for i in (0..last).rev() {
-            let (node_id, via_scid, pubkey) = route[i];
-            let (node_features, channel_features) = hop_features(&node_id, via_scid)?;
-
-            let (_, next_scid, _) = route[i + 1];
-            let next_channel = graph.channel(next_scid)?;
-            let (directed, _) = next_channel.as_directed_from(&node_id)?;
-            let channel_update_info = if directed.source() == &next_channel.node_one {
-                next_channel.one_to_two.as_ref()
-            } else {
-                next_channel.two_to_one.as_ref()
-            }?;
-
-            // forwarded is the amount sent over next_channel (before this hop's own fee is added on top for the
-            // preceding channel), so check it against next_channel's own advertised bounds before computing the fee.
-            if forwarded > channel_update_info.htlc_maximum_msat
-                || forwarded < channel_update_info.htlc_minimum_msat
-            {
-                return None;
-            }
-
-            let proportional_fee = forwarded
-                .checked_mul(channel_update_info.fees.proportional_millionths as u64)
-                .map(|v| v / 1_000_000)?;
-            let fee = (channel_update_info.fees.base_msat as u64).checked_add(proportional_fee)?;
-            forwarded = forwarded.checked_add(fee)?;
-
-            hops.push(RouteHop {
-                pubkey,
-                node_features,
-                short_channel_id: via_scid,
-                channel_features,
-                fee_msat: fee,
-                cltv_expiry_delta: channel_update_info.cltv_expiry_delta as u32,
-                maybe_announced_channel: true,
-            });
-        }
-
-        hops.reverse();
-
-        if hops.len() < 2 {
+        let path = assemble_path(&graph, &route, amount_msat)?;
+        if path.hops.len() < 2 {
             return None;
         }
 
         // The first-hop HTLC carries amount_msat + all intermediate fees. Verify the total fits within our live
         // outbound limit before returning.
-        let total_outgoing: u64 = hops.iter().map(|h| h.fee_msat).sum();
+        let total_outgoing: u64 = path.hops.iter().map(|h| h.fee_msat).sum();
         if total_outgoing > first_hop.next_outbound_htlc_limit_msat {
             return None;
         }
 
-        Some(Path {
-            hops,
-            blinded_tail: None,
-        })
+        Some(path)
     }
+}
+
+/// Builds a [`Path`] that delivers `amount_msat` along `route`, where each entry is `(node_id, arrived_via_scid,
+/// pubkey)` and the first entry is reached over one of the sending node's own channels. Fees are computed from the
+/// graph's channel updates, backwards from the final hop, so each hop's proportional fee is charged on the amount it
+/// actually forwards. Returns `None` if a channel is missing from the graph, or if an amount forwarded over a channel
+/// after the first is outside that channel's advertised HTLC limits. The first hop's limits are not checked here,
+/// because the sender knows its own channel's live limits.
+fn assemble_path(
+    graph: &ReadOnlyNetworkGraph,
+    route: &[(NodeId, u64, PublicKey)],
+    amount_msat: u64,
+) -> Option<Path> {
+    let last = route.len().checked_sub(1)?;
+    let mut hops = Vec::with_capacity(route.len());
+    let mut forwarded = amount_msat;
+
+    // Resolve (node_features, channel_features) for a hop. The simulated network does not have node announcements,
+    // so node features fall back to empty. All channels in the simulated network are announced.
+    let hop_features =
+        |node_id: &NodeId, via_scid: u64| -> Option<(NodeFeatures, ChannelFeatures)> {
+            let node_features = graph
+                .node(node_id)
+                .and_then(|n| n.announcement_info.as_ref().map(|a| a.features().clone()))
+                .unwrap_or_else(NodeFeatures::empty);
+            let channel_features = graph.channel(via_scid)?.features.clone();
+            Some((node_features, channel_features))
+        };
+
+    // Final hop: fee_msat carries the delivery amount; cltv_expiry_delta carries the destination's final CLTV
+    // (matching LDK's shifted-by-one RouteHop convention).
+    {
+        let (node_id, via_scid, pubkey) = route[last];
+        let (node_features, channel_features) = hop_features(&node_id, via_scid)?;
+        hops.push(RouteHop {
+            pubkey,
+            node_features,
+            short_channel_id: via_scid,
+            channel_features,
+            fee_msat: amount_msat,
+            cltv_expiry_delta: FINAL_CLTV_EXPIRY_DELTA,
+            maybe_announced_channel: true,
+        });
+    }
+
+    // Non-final hops, from second-to-last back to first.
+    for i in (0..last).rev() {
+        let (node_id, via_scid, pubkey) = route[i];
+        let (node_features, channel_features) = hop_features(&node_id, via_scid)?;
+
+        let (_, next_scid, _) = route[i + 1];
+        let channel_update_info = directed_update(graph, next_scid, &node_id)?;
+
+        // forwarded is the amount sent over next_channel (before this hop's own fee is added on top for the
+        // preceding channel), so check it against next_channel's own advertised bounds before computing the fee.
+        if forwarded > channel_update_info.htlc_maximum_msat
+            || forwarded < channel_update_info.htlc_minimum_msat
+        {
+            return None;
+        }
+
+        let fee = forwarding_fee(channel_update_info, forwarded)?;
+        forwarded = forwarded.checked_add(fee)?;
+
+        hops.push(RouteHop {
+            pubkey,
+            node_features,
+            short_channel_id: via_scid,
+            channel_features,
+            fee_msat: fee,
+            cltv_expiry_delta: channel_update_info.cltv_expiry_delta as u32,
+            maybe_announced_channel: true,
+        });
+    }
+
+    hops.reverse();
+    Some(Path {
+        hops,
+        blinded_tail: None,
+    })
+}
+
+/// Returns the channel update that `from` advertises for sending over channel `scid`, or `None` if the channel isn't
+/// in the graph, `from` isn't one of its ends, or `from` hasn't advertised an update.
+fn directed_update<'a>(
+    graph: &'a ReadOnlyNetworkGraph,
+    scid: u64,
+    from: &NodeId,
+) -> Option<&'a ChannelUpdateInfo> {
+    let channel = graph.channel(scid)?;
+    let (directed, _) = channel.as_directed_from(from)?;
+    if directed.source() == &channel.node_one {
+        channel.one_to_two.as_ref()
+    } else {
+        channel.two_to_one.as_ref()
+    }
+}
+
+/// The fee charged by a node to forward `amount_msat` over a channel with the update provided.
+fn forwarding_fee(update: &ChannelUpdateInfo, amount_msat: u64) -> Option<u64> {
+    let proportional_fee = amount_msat
+        .checked_mul(update.fees.proportional_millionths as u64)
+        .map(|v| v / 1_000_000)?;
+    (update.fees.base_msat as u64).checked_add(proportional_fee)
 }
 
 #[async_trait]
@@ -798,6 +923,860 @@ impl<T: SimNetwork, C: Clock> ProbingStrategy for RandomWalkStrategy<T, C> {
         let amount_msat = random_range(&self.rng, self.min_amount_msat, self.max_amount_msat);
 
         self.try_build_path(target_hops, amount_msat).await
+    }
+}
+
+/// The error-message ("oracle") balance discovery attack (Herrera-Joancomartí et al. 2019; Kappos et al. 2021): a
+/// single node measures the balances of channels elsewhere in the network by binary search with probes.
+///
+/// To measure how much `X` can send over its channel to `Y`, the node probes along a path that ends with that channel,
+/// `us -> ... -> X -> Y`, with `Y` as the destination. Probes carry a payment hash that can't be settled, so they
+/// never move balances. The probe's error says where it stopped:
+/// - It reached `Y` ([`PaymentOutcome::Success`]): `X` can send at least the amount.
+/// - It failed at the `X -> Y` hop with `InsufficientBalance`: `X` can send less than the amount.
+/// - Anything else (a failure at an earlier hop, or another reason) says nothing about `X -> Y`, and is counted as
+///   inconclusive. A search is abandoned after `max_inconclusive` of them.
+///
+/// Each search halves the range of possible balances until it is narrower than `precision_msat`, then writes its
+/// bounds to the balance discovery log (`bda_balances_*.csv`). Amounts are tested between the target channel's
+/// minimum and maximum HTLC size: if the maximum is smaller than the capacity and every probe gets through, the result
+/// is only a lower bound. If balances change during a search so that a new result contradicts an earlier one, the
+/// earlier bound is dropped and the search continues.
+///
+/// Targets are every channel direction whose sending end is at most `max_hops_to_target` hops from the node (by the
+/// node's own graph), one direction per channel (the end nearest to the node, ties broken at random), excluding the
+/// node's own channels. They are searched in a random order that is fixed for the run, starting again from the top
+/// when the list is exhausted (a new sweep). Up to `max_concurrent_searches` channels are searched at once, each
+/// with at most one probe in flight. No channel other than the node's own is on the path of two in-flight probes, so
+/// that the node's probes don't lock liquidity that another of its probes is measuring. The node's own channels can
+/// carry several of its probes at once, as long as each fits in the channel's live outbound liquidity: the node knows
+/// how much its own probes lock there, and waits for them rather than giving up on a target when they lock too much.
+/// (Kappos et al. don't model probe concurrency at all; their simulation measures the whole network at each snapshot.)
+///
+/// Paths go through the node's own channels: with `max_hops_to_target = 1`, the node must have a channel to the
+/// target channel's sending end with enough outbound liquidity for the probe. If it can't route an amount to the
+/// target, the search ends with what it knows so far (`route_limited`).
+///
+/// The probe amounts are set by the search, so the probing config's `min_amount_msat` and `max_amount_msat` don't
+/// apply, and `max_locked_msat` must be large enough for probes of up to the targets' capacities.
+pub struct BalanceDiscoveryStrategy<T: SimNetwork, C: Clock> {
+    node: Arc<SimNode<T, C>>,
+    /// The most hops from the node to the start of a target channel.
+    pub max_hops_to_target: usize,
+    /// A search stops once the balance is known to within this many msat.
+    pub precision_msat: u64,
+    /// The most channels searched at the same time.
+    pub max_concurrent_searches: usize,
+    /// A search is abandoned after this many inconclusive probes.
+    pub max_inconclusive: u32,
+    /// Whether a re-measurement starts by checking the channel's last measurement.
+    pub incremental: bool,
+    /// The most new searches tried on a single tick, which bounds the work done per tick when targets can't be
+    /// reached.
+    new_searches_per_tick: usize,
+    event_log: Option<Arc<EventLog>>,
+    state: StdMutex<BdaState>,
+    rng: StdMutex<ChaCha8Rng>,
+}
+
+/// One channel direction measured by [`BalanceDiscoveryStrategy`]: how much `from` can send to `to` over `scid`.
+#[derive(Debug, Clone)]
+struct BdaTarget {
+    scid: u64,
+    from: NodeId,
+    from_pubkey: PublicKey,
+    to: NodeId,
+    to_pubkey: PublicKey,
+    capacity_msat: u64,
+    htlc_minimum_msat: u64,
+    htlc_maximum_msat: u64,
+}
+
+/// The state of one binary search.
+#[derive(Debug)]
+struct BdaSearch {
+    target: BdaTarget,
+    /// The largest amount known to get through the channel.
+    lower_msat: u64,
+    /// The smallest amount known to fail at the channel for lack of balance, or `max_testable_msat + 1` if none has.
+    fail_msat: u64,
+    /// The largest amount that can be sent over the channel: its capacity, capped by its maximum HTLC size.
+    max_testable_msat: u64,
+    /// The largest amount that the probing node could route to the channel, if it couldn't route an amount that the
+    /// search wanted to test.
+    route_cap_msat: Option<u64>,
+    /// Amounts to test before bisecting, from the channel's last measurement (incremental re-measurement). Each is
+    /// tested only while it is still strictly between the bounds.
+    checks: Vec<u64>,
+    probes: u32,
+    inconclusive: u32,
+    started: SystemTime,
+    /// The amount of this search's probe that is in flight, if any.
+    in_flight_msat: Option<u64>,
+    hops_to_target: usize,
+    sweep: u64,
+}
+
+/// What a search does next.
+enum BdaStep {
+    /// Probe with this amount.
+    Probe(u64),
+    /// The search is finished, with this outcome.
+    Done(&'static str),
+}
+
+impl BdaSearch {
+    /// Starts the search by checking a previous measurement, `[lower, upper]`: whether the target can still send
+    /// `lower`, and still can't send `upper + 1`. If both hold, the search is done.
+    fn check_previous(&mut self, lower_msat: u64, upper_msat: u64) {
+        self.checks = [lower_msat, upper_msat.saturating_add(1)]
+            .into_iter()
+            .filter(|a| *a > 0 && *a <= self.max_testable_msat)
+            .collect();
+    }
+
+    fn new(target: BdaTarget, started: SystemTime, sweep: u64) -> Self {
+        let max_testable_msat = target.capacity_msat.min(target.htlc_maximum_msat);
+        BdaSearch {
+            target,
+            lower_msat: 0,
+            fail_msat: max_testable_msat + 1,
+            max_testable_msat,
+            route_cap_msat: None,
+            checks: vec![],
+            probes: 0,
+            inconclusive: 0,
+            started,
+            in_flight_msat: None,
+            hops_to_target: 0,
+            sweep,
+        }
+    }
+
+    /// The largest amount that the target may be able to send, given what is known.
+    fn upper_msat(&self) -> u64 {
+        self.fail_msat - 1
+    }
+
+    fn next_step(&self, precision_msat: u64, max_inconclusive: u32) -> BdaStep {
+        if self.inconclusive >= max_inconclusive {
+            return BdaStep::Done("abandoned");
+        }
+        let nothing_failed = self.fail_msat > self.max_testable_msat;
+        if self.fail_msat - self.lower_msat <= precision_msat {
+            return BdaStep::Done(
+                if nothing_failed && self.max_testable_msat < self.target.capacity_msat {
+                    "at_htlc_max"
+                } else {
+                    "measured"
+                },
+            );
+        }
+        // A check from the last measurement that is still between the bounds comes first. Otherwise bisect: fail -
+        // lower > precision >= 1, so the midpoint is strictly between the bounds.
+        let check = self.checks.iter().copied().find(|a| {
+            *a > self.lower_msat && *a < self.fail_msat && *a >= self.target.htlc_minimum_msat
+        });
+        let mut amount = check.unwrap_or_else(|| {
+            (self.lower_msat + (self.fail_msat - self.lower_msat) / 2)
+                .max(self.target.htlc_minimum_msat)
+        });
+        // If the probing node can't route the midpoint, test the most it can route instead: that either raises the
+        // lower bound to it (and the search can go no higher) or narrows the range below it.
+        if let Some(cap) = self.route_cap_msat {
+            if cap < amount {
+                if cap <= self.lower_msat || cap < self.target.htlc_minimum_msat {
+                    return BdaStep::Done("route_limited");
+                }
+                amount = cap;
+            }
+        }
+        if amount >= self.fail_msat {
+            // Amounts below the channel's minimum HTLC size can't be tested, so this is as close as we can get.
+            return BdaStep::Done("measured");
+        }
+        BdaStep::Probe(amount)
+    }
+
+    /// Updates the bounds with a probe of `amount_msat` that reached the destination (`got_through`) or failed at the
+    /// target channel for lack of balance. A result that contradicts an earlier one means that the balance has
+    /// changed, so the earlier bound is dropped.
+    fn record(&mut self, amount_msat: u64, got_through: bool) {
+        if got_through {
+            self.lower_msat = amount_msat;
+            if self.fail_msat <= amount_msat {
+                self.fail_msat = self.max_testable_msat + 1;
+            }
+        } else {
+            self.fail_msat = amount_msat;
+            if self.lower_msat >= amount_msat {
+                self.lower_msat = 0;
+            }
+        }
+    }
+}
+
+/// The mutable state of a [`BalanceDiscoveryStrategy`].
+#[derive(Default)]
+struct BdaState {
+    initialized: bool,
+    targets: Vec<BdaTarget>,
+    /// Index of the next target to start a search for.
+    next_target: usize,
+    /// How many times the target list has been worked through.
+    sweep: u64,
+    searches: Vec<BdaSearch>,
+    /// Index into `searches` to start looking for a search to probe from, so that searches take turns.
+    cursor: usize,
+    /// Channels after the first hop on the path of an in-flight probe. The node's own channels are never busy: it
+    /// knows how much its own probes lock on them, so several probes can share one as long as each fits.
+    busy_scids: HashSet<u64>,
+    /// The number of the node's probes in flight on each of its own channels.
+    own_in_flight: HashMap<u64, u32>,
+    /// The bounds of each channel's last `measured` result, for incremental re-measurement.
+    last_measured: HashMap<u64, (u64, u64)>,
+}
+
+impl BdaState {
+    /// Remembers the bounds of measured channels among finished searches, for incremental re-measurement.
+    fn remember(&mut self, finished: &[BdaBalanceRecord]) {
+        for record in finished.iter().filter(|r| r.outcome == "measured") {
+            self.last_measured
+                .insert(record.scid, (record.lower_msat, record.upper_msat));
+        }
+    }
+}
+
+/// The result of trying to build a probe path for a search.
+enum BdaPath {
+    /// A path, with the number of hops before the target channel.
+    Ready(Path, usize),
+    /// Every route goes through a channel that is busy with another probe, so try again later.
+    Busy,
+    /// The node can't route this amount to the target channel. Holds the largest smaller amount it could route along
+    /// the same route, if any.
+    Limited(Option<u64>),
+}
+
+/// What a search does on this tick.
+enum BdaAction {
+    /// Send this probe.
+    Probe(Path),
+    /// Wait for a busy route to be free.
+    Wait,
+    /// The search is finished, with this outcome.
+    Finished(&'static str),
+}
+
+/// The probing node's own channels, read once per tick: sorted by outbound liquidity (most first, then by scid), and
+/// grouped by peer in the same order.
+struct FirstHops {
+    sorted: Vec<LocalChannel>,
+    by_peer: HashMap<NodeId, Vec<usize>>,
+}
+
+impl FirstHops {
+    fn new(mut local: Vec<LocalChannel>) -> Self {
+        local.sort_by(|a, b| {
+            b.next_outbound_htlc_limit_msat
+                .cmp(&a.next_outbound_htlc_limit_msat)
+                .then(a.short_channel_id.cmp(&b.short_channel_id))
+        });
+        let mut by_peer: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (i, c) in local.iter().enumerate() {
+            by_peer
+                .entry(NodeId::from_pubkey(&c.counterparty))
+                .or_default()
+                .push(i);
+        }
+        FirstHops {
+            sorted: local,
+            by_peer,
+        }
+    }
+
+    fn get(&self, scid: u64) -> Option<&LocalChannel> {
+        self.sorted.iter().find(|c| c.short_channel_id == scid)
+    }
+}
+
+impl<T: SimNetwork, C: Clock> BalanceDiscoveryStrategy<T, C> {
+    /// Creates a new balance discovery strategy. `max_hops_to_target` is clamped to `[1, MAX_PATH_LENGTH_ESTIMATE -
+    /// 1]`, and the other settings to at least 1.
+    pub fn new(
+        node: Arc<SimNode<T, C>>,
+        max_hops_to_target: usize,
+        precision_msat: u64,
+        max_concurrent_searches: usize,
+        max_inconclusive: u32,
+        seed: Option<u64>,
+    ) -> Self {
+        let rng = StdMutex::new(probing_rng(seed, &node.get_info().pubkey));
+        Self {
+            node,
+            max_hops_to_target: max_hops_to_target.clamp(1, MAX_PATH_LENGTH_ESTIMATE as usize - 1),
+            precision_msat: precision_msat.max(1),
+            max_concurrent_searches: max_concurrent_searches.max(1),
+            max_inconclusive: max_inconclusive.max(1),
+            incremental: false,
+            new_searches_per_tick: 16,
+            event_log: None,
+            state: StdMutex::new(BdaState::default()),
+            rng,
+        }
+    }
+
+    /// Re-measures channels starting from their last measurement: it is checked with two probes (the old lower bound
+    /// should get through, and one more than the old upper bound should fail), and the search only continues if the
+    /// balance has moved.
+    pub fn with_incremental(mut self, incremental: bool) -> Self {
+        self.incremental = incremental;
+        self
+    }
+
+    /// Writes the result of every finished search to the log provided.
+    pub fn with_event_log(mut self, event_log: Option<Arc<EventLog>>) -> Self {
+        self.event_log = event_log;
+        self
+    }
+
+    fn our_node_id(&self) -> NodeId {
+        NodeId::from_pubkey(&self.node.get_info().pubkey)
+    }
+
+    /// Builds the target list from the node's graph: every channel direction whose sending end is within
+    /// `max_hops_to_target` hops, shuffled.
+    fn init_targets(&self, state: &mut BdaState, graph: &ReadOnlyNetworkGraph) {
+        let ours = self.our_node_id();
+
+        // Hop distances from our node, over channel directions that are enabled.
+        let mut distance: HashMap<NodeId, usize> = HashMap::from([(ours, 0)]);
+        let mut frontier = vec![ours];
+        for depth in 1..=self.max_hops_to_target {
+            let mut next = vec![];
+            for current in frontier {
+                let Some(info) = graph.node(&current) else {
+                    continue;
+                };
+                for scid in &info.channels {
+                    let Some(channel) = graph.channel(*scid) else {
+                        continue;
+                    };
+                    let Some((_, neighbor)) = channel.as_directed_from(&current) else {
+                        continue;
+                    };
+                    if distance.contains_key(neighbor)
+                        || !directed_update(graph, *scid, &current).is_some_and(|u| u.enabled)
+                    {
+                        continue;
+                    }
+                    distance.insert(*neighbor, depth);
+                    next.push(*neighbor);
+                }
+            }
+            frontier = next;
+        }
+
+        let mut channels: Vec<(u64, NodeId, NodeId, u64)> = graph
+            .channels()
+            .unordered_iter()
+            .filter_map(|(scid, c)| {
+                Some((
+                    *scid,
+                    c.node_one,
+                    c.node_two,
+                    c.capacity_sats?.checked_mul(1000)?,
+                ))
+            })
+            .collect();
+        channels.sort_unstable_by_key(|c| c.0);
+
+        let mut rng = self.rng.lock().unwrap_or_else(|e| e.into_inner());
+        let mut targets = vec![];
+        for (scid, one, two, capacity_msat) in channels {
+            if one == ours || two == ours {
+                continue;
+            }
+            // Directions whose sending end is close enough and that are enabled, nearest first.
+            let mut candidates: Vec<(usize, NodeId, NodeId)> = [(one, two), (two, one)]
+                .into_iter()
+                .filter_map(|(from, to)| {
+                    let d = *distance.get(&from)?;
+                    directed_update(graph, scid, &from)
+                        .is_some_and(|u| u.enabled)
+                        .then_some((d, from, to))
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_by_key(|c| c.0);
+            let (_, from, to) = if candidates.len() == 2 && candidates[0].0 == candidates[1].0 {
+                candidates[rng.gen_range(0..2)]
+            } else {
+                candidates[0]
+            };
+            let (Ok(from_pubkey), Ok(to_pubkey), Some(update)) = (
+                PublicKey::try_from(from),
+                PublicKey::try_from(to),
+                directed_update(graph, scid, &from),
+            ) else {
+                continue;
+            };
+            targets.push(BdaTarget {
+                scid,
+                from,
+                from_pubkey,
+                to,
+                to_pubkey,
+                capacity_msat,
+                htlc_minimum_msat: update.htlc_minimum_msat,
+                htlc_maximum_msat: update.htlc_maximum_msat,
+            });
+        }
+        targets.shuffle(&mut *rng);
+
+        log::info!(
+            "Balance discovery from {} will measure {} channels within {} hop(s).",
+            self.node.get_info().pubkey,
+            targets.len(),
+            self.max_hops_to_target
+        );
+        state.targets = targets;
+        state.initialized = true;
+    }
+
+    /// Finds the shortest route from our node to the target's sending end, of at most `max_hops_to_target` hops,
+    /// that avoids the target channel, the target's receiving end and (if `busy` is provided) busy channels. The first
+    /// hop to each peer is our channel to it with the most outbound liquidity. Returns `(node_id, arrived_via_scid,
+    /// pubkey)` for each hop.
+    fn route_to(
+        &self,
+        graph: &ReadOnlyNetworkGraph,
+        first_hops: &FirstHops,
+        target: &BdaTarget,
+        busy: Option<&HashSet<u64>>,
+    ) -> Option<Vec<(NodeId, u64, PublicKey)>> {
+        let is_busy = |scid: u64| busy.is_some_and(|b| b.contains(&scid));
+
+        // The target starts at one of our peers: use our best channel to it.
+        if let Some(channels) = first_hops.by_peer.get(&target.from) {
+            if let Some(c) = channels
+                .iter()
+                .map(|i| &first_hops.sorted[*i])
+                .find(|c| !is_busy(c.short_channel_id))
+            {
+                return Some(vec![(target.from, c.short_channel_id, c.counterparty)]);
+            }
+        }
+        if self.max_hops_to_target == 1 {
+            return None;
+        }
+
+        let ours = self.our_node_id();
+        let mut parent: HashMap<NodeId, (NodeId, u64, PublicKey)> = HashMap::new();
+        let mut frontier = vec![];
+        for channel in &first_hops.sorted {
+            let peer = NodeId::from_pubkey(&channel.counterparty);
+            if peer == target.to || is_busy(channel.short_channel_id) || parent.contains_key(&peer)
+            {
+                continue;
+            }
+            parent.insert(peer, (ours, channel.short_channel_id, channel.counterparty));
+            frontier.push(peer);
+        }
+
+        let mut depth = 1;
+        while !parent.contains_key(&target.from) && depth < self.max_hops_to_target {
+            let mut next = vec![];
+            for current in frontier {
+                let Some(info) = graph.node(&current) else {
+                    continue;
+                };
+                for scid in &info.channels {
+                    if *scid == target.scid || is_busy(*scid) {
+                        continue;
+                    }
+                    let Some(channel) = graph.channel(*scid) else {
+                        continue;
+                    };
+                    let Some((_, neighbor)) = channel.as_directed_from(&current) else {
+                        continue;
+                    };
+                    if *neighbor == ours || *neighbor == target.to || parent.contains_key(neighbor)
+                    {
+                        continue;
+                    }
+                    if !directed_update(graph, *scid, &current).is_some_and(|u| u.enabled) {
+                        continue;
+                    }
+                    let Ok(pubkey) = PublicKey::try_from(*neighbor) else {
+                        continue;
+                    };
+                    parent.insert(*neighbor, (current, *scid, pubkey));
+                    next.push(*neighbor);
+                }
+            }
+            frontier = next;
+            depth += 1;
+        }
+
+        let mut route = vec![];
+        let mut current = target.from;
+        while current != ours {
+            let (previous, scid, pubkey) = *parent.get(&current)?;
+            route.push((current, scid, pubkey));
+            current = previous;
+        }
+        route.reverse();
+        Some(route)
+    }
+
+    /// Builds the path for a probe of `amount_msat` over `route` (which ends with the target channel), if the first
+    /// hop can carry it.
+    fn path_on_route(
+        graph: &ReadOnlyNetworkGraph,
+        first_hop: &LocalChannel,
+        route: &[(NodeId, u64, PublicKey)],
+        amount_msat: u64,
+    ) -> Option<Path> {
+        let path = assemble_path(graph, route, amount_msat)?;
+        let total_msat: u64 = path.hops.iter().map(|h| h.fee_msat).sum();
+        (total_msat <= first_hop.next_outbound_htlc_limit_msat
+            && total_msat >= first_hop.next_outbound_htlc_minimum_msat)
+            .then_some(path)
+    }
+
+    /// Builds a path that probes the target channel with `amount_msat`. `own_in_flight` counts the node's probes in
+    /// flight on each of its channels: if the first hop is short of liquidity while some are, the search waits for
+    /// them rather than concluding that the amount can't be routed.
+    fn probe_path(
+        &self,
+        graph: &ReadOnlyNetworkGraph,
+        first_hops: &FirstHops,
+        target: &BdaTarget,
+        amount_msat: u64,
+        busy: &HashSet<u64>,
+        own_in_flight: &HashMap<u64, u32>,
+    ) -> BdaPath {
+        if busy.contains(&target.scid) {
+            return BdaPath::Busy;
+        }
+        let Some(mut route) = self.route_to(graph, first_hops, target, Some(busy)) else {
+            // If the only routes are busy, wait for them. Otherwise the target is out of reach.
+            return match self.route_to(graph, first_hops, target, None) {
+                Some(_) => BdaPath::Busy,
+                None => BdaPath::Limited(None),
+            };
+        };
+        let hops_to_target = route.len();
+        route.push((target.to, target.scid, target.to_pubkey));
+        let Some(first_hop) = first_hops.get(route[0].1) else {
+            return BdaPath::Limited(None);
+        };
+
+        if let Some(path) = Self::path_on_route(graph, first_hop, &route, amount_msat) {
+            return BdaPath::Ready(path, hops_to_target);
+        }
+        if own_in_flight
+            .get(&first_hop.short_channel_id)
+            .is_some_and(|n| *n > 0)
+            && assemble_path(graph, &route, amount_msat).is_some()
+        {
+            // Only the first hop's liquidity is short, and some of it is locked by our own probes.
+            return BdaPath::Busy;
+        }
+
+        // Find the largest smaller amount that this route can carry, by binary search.
+        let (mut ok, mut too_big) = (0, amount_msat);
+        while too_big - ok > 1 {
+            let mid = ok + (too_big - ok) / 2;
+            if Self::path_on_route(graph, first_hop, &route, mid).is_some() {
+                ok = mid;
+            } else {
+                too_big = mid;
+            }
+        }
+        BdaPath::Limited((ok > 0).then_some(ok))
+    }
+
+    /// Works out what a search that isn't waiting for a probe does next, and marks it in flight if it probes.
+    fn step_search(
+        &self,
+        search: &mut BdaSearch,
+        graph: &ReadOnlyNetworkGraph,
+        first_hops: &FirstHops,
+        busy: &HashSet<u64>,
+        own_in_flight: &HashMap<u64, u32>,
+    ) -> BdaAction {
+        // At most twice: once with the search's chosen amount, and once more with a route cap if that was too much.
+        for _ in 0..2 {
+            let amount = match search.next_step(self.precision_msat, self.max_inconclusive) {
+                BdaStep::Done(outcome) => return BdaAction::Finished(outcome),
+                BdaStep::Probe(amount) => amount,
+            };
+            match self.probe_path(
+                graph,
+                first_hops,
+                &search.target,
+                amount,
+                busy,
+                own_in_flight,
+            ) {
+                BdaPath::Ready(path, hops) => {
+                    search.in_flight_msat = Some(amount);
+                    search.hops_to_target = hops;
+                    return BdaAction::Probe(path);
+                },
+                BdaPath::Busy => return BdaAction::Wait,
+                BdaPath::Limited(Some(cap)) if cap < amount => search.route_cap_msat = Some(cap),
+                BdaPath::Limited(_) => return BdaAction::Finished("route_limited"),
+            }
+        }
+        BdaAction::Finished("route_limited")
+    }
+
+    /// Turns a finished search into a log row, without the actual balances (which are filled in when it is logged).
+    fn finished_record(&self, search: &BdaSearch, outcome: &'static str) -> BdaBalanceRecord {
+        BdaBalanceRecord {
+            time: self.node.clock.now(),
+            start_time: search.started,
+            observer: self.node.get_info().pubkey,
+            scid: search.target.scid,
+            from_node: search.target.from_pubkey,
+            to_node: search.target.to_pubkey,
+            capacity_msat: search.target.capacity_msat,
+            lower_msat: search.lower_msat,
+            upper_msat: search.upper_msat(),
+            outcome,
+            probes: search.probes,
+            inconclusive: search.inconclusive,
+            hops_to_target: search.hops_to_target,
+            sweep: search.sweep,
+            from_previous: !search.checks.is_empty(),
+            actual_balance_msat: None,
+            actual_sendable_msat: None,
+            strategy: "balance_discovery",
+        }
+    }
+
+    /// Logs finished searches, with the measured channel's actual state for analysis.
+    async fn log_finished(&self, finished: Vec<BdaBalanceRecord>) {
+        let Some(event_log) = &self.event_log else {
+            return;
+        };
+        for mut record in finished {
+            if let Ok(channels) = self.node.network_channels(&record.from_node).await {
+                if let Some(c) = channels.iter().find(|c| c.short_channel_id == record.scid) {
+                    record.actual_balance_msat = Some(c.local_balance_msat);
+                    record.actual_sendable_msat = Some(c.next_outbound_htlc_limit_msat);
+                }
+            }
+            if let Err(e) = event_log.log_bda_balance(&record) {
+                log::error!("Could not log balance discovery result: {e}");
+            }
+        }
+    }
+
+    /// Picks the next probe: a step in a search that isn't waiting for a probe, or else the first step of a new
+    /// search. Searches that turn out to be finished are moved to `finished`.
+    fn pick_probe(
+        &self,
+        state: &mut BdaState,
+        graph: &ReadOnlyNetworkGraph,
+        first_hops: &FirstHops,
+        finished: &mut Vec<BdaBalanceRecord>,
+    ) -> Option<Path> {
+        let now = self.node.clock.now();
+        let mut done: Vec<usize> = vec![];
+        let mut chosen: Option<(usize, Path)> = None;
+
+        let n = state.searches.len();
+        for j in 0..n {
+            let i = (state.cursor + j) % n;
+            if state.searches[i].in_flight_msat.is_some() {
+                continue;
+            }
+            let search = &mut state.searches[i];
+            match self.step_search(
+                search,
+                graph,
+                first_hops,
+                &state.busy_scids,
+                &state.own_in_flight,
+            ) {
+                BdaAction::Probe(path) => {
+                    chosen = Some((i, path));
+                    break;
+                },
+                BdaAction::Wait => {},
+                BdaAction::Finished(outcome) => {
+                    finished.push(self.finished_record(search, outcome));
+                    done.push(i);
+                },
+            }
+        }
+
+        // Start new searches if nothing is ready and there is room.
+        if chosen.is_none() {
+            let active: HashSet<u64> = state.searches.iter().map(|s| s.target.scid).collect();
+            let mut tried = 0;
+            while tried < self.new_searches_per_tick.min(state.targets.len())
+                && state.searches.len() - done.len() < self.max_concurrent_searches
+            {
+                tried += 1;
+                if state.next_target >= state.targets.len() {
+                    state.next_target = 0;
+                    state.sweep += 1;
+                }
+                let target = state.targets[state.next_target].clone();
+                state.next_target += 1;
+                if active.contains(&target.scid) {
+                    continue;
+                }
+
+                let mut search = BdaSearch::new(target, now, state.sweep);
+                if self.incremental {
+                    if let Some((lower, upper)) = state.last_measured.get(&search.target.scid) {
+                        search.check_previous(*lower, *upper);
+                    }
+                }
+                match self.step_search(
+                    &mut search,
+                    graph,
+                    first_hops,
+                    &state.busy_scids,
+                    &state.own_in_flight,
+                ) {
+                    BdaAction::Probe(path) => {
+                        state.searches.push(search);
+                        chosen = Some((state.searches.len() - 1, path));
+                        break;
+                    },
+                    // Keep the search, and probe it once its route is free.
+                    BdaAction::Wait => state.searches.push(search),
+                    BdaAction::Finished(outcome) => {
+                        finished.push(self.finished_record(&search, outcome));
+                    },
+                }
+            }
+        }
+
+        let path = chosen.map(|(i, path)| {
+            state.cursor = i + 1;
+            state
+                .busy_scids
+                .extend(path.hops.iter().skip(1).map(|h| h.short_channel_id));
+            if let Some(first) = path.hops.first() {
+                *state
+                    .own_in_flight
+                    .entry(first.short_channel_id)
+                    .or_default() += 1;
+            }
+            path
+        });
+
+        // Remove finished searches, highest index first. Searches that move are not waiting on anything that depends
+        // on their index (results are matched by target channel).
+        done.sort_unstable();
+        for i in done.into_iter().rev() {
+            state.searches.swap_remove(i);
+        }
+        if !state.searches.is_empty() {
+            state.cursor %= state.searches.len();
+        } else {
+            state.cursor = 0;
+        }
+        path
+    }
+}
+
+#[async_trait]
+impl<T: SimNetwork, C: Clock> ProbingStrategy for BalanceDiscoveryStrategy<T, C> {
+    fn name(&self) -> &'static str {
+        "balance_discovery"
+    }
+
+    async fn next_probe(&self) -> Option<Path> {
+        let first_hops = FirstHops::new(self.node.local_channels().await.ok()?);
+        let mut finished = vec![];
+        let path = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let graph = self.node.pathfinding_graph.read_only();
+            if !state.initialized {
+                self.init_targets(&mut state, &graph);
+            }
+            if state.targets.is_empty() {
+                None
+            } else {
+                let path = self.pick_probe(&mut state, &graph, &first_hops, &mut finished);
+                state.remember(&finished);
+                path
+            }
+        };
+        self.log_finished(finished).await;
+        path
+    }
+
+    async fn on_probe_result(&self, path: &Path, result: Option<&ProbeResult>) {
+        let Some(target_hop) = path.hops.last() else {
+            return;
+        };
+        let target_index = path.hops.len() - 1;
+        let mut finished = vec![];
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for hop in path.hops.iter().skip(1) {
+                state.busy_scids.remove(&hop.short_channel_id);
+            }
+            if let Some(first) = path.hops.first() {
+                if let Some(n) = state.own_in_flight.get_mut(&first.short_channel_id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        state.own_in_flight.remove(&first.short_channel_id);
+                    }
+                }
+            }
+            let Some(i) = state.searches.iter().position(|s| {
+                s.target.scid == target_hop.short_channel_id && s.in_flight_msat.is_some()
+            }) else {
+                return;
+            };
+            let search = &mut state.searches[i];
+            let amount = search.in_flight_msat.take().expect("checked above");
+
+            // Without a result (not sent, or not resolved) nothing was learned, and the step is retried.
+            if let Some(probe) = result {
+                search.probes += 1;
+                let failed_for_balance = |index: usize| {
+                    index == target_index
+                        && probe
+                            .result
+                            .failure
+                            .as_ref()
+                            .is_some_and(|f| f.reason == "InsufficientBalance")
+                };
+                match probe.result.payment_outcome {
+                    PaymentOutcome::Success => search.record(amount, true),
+                    PaymentOutcome::IndexFailure(index) if failed_for_balance(index) => {
+                        search.record(amount, false)
+                    },
+                    _ => search.inconclusive += 1,
+                }
+            }
+
+            if let BdaStep::Done(outcome) =
+                search.next_step(self.precision_msat, self.max_inconclusive)
+            {
+                finished.push(self.finished_record(search, outcome));
+                state.searches.swap_remove(i);
+                if state.cursor >= state.searches.len() {
+                    state.cursor = 0;
+                }
+                state.remember(&finished);
+            }
+        }
+        self.log_finished(finished).await;
     }
 }
 
@@ -818,8 +1797,8 @@ pub struct ProbeStats {
 /// `Prober` and `run_prober`.
 pub struct Prober<T: SimNetwork, C: Clock> {
     node: Arc<SimNode<T, C>>,
-    /// The strategy that decides what to probe.
-    strategy: Box<dyn ProbingStrategy>,
+    /// The strategy that decides what to probe. Shared with the tasks that track probes, which report results to it.
+    strategy: Arc<dyn ProbingStrategy>,
     /// How often to fire a probe attempt.
     interval: Duration,
     /// How long to wait before the first interval starts, so that nodes' probes are spread across the interval.
@@ -843,7 +1822,7 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
     ) -> Self {
         Self {
             node,
-            strategy,
+            strategy: Arc::from(strategy),
             interval,
             start_offset: Duration::ZERO,
             max_locked_msat,
@@ -911,6 +1890,7 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
                 self.stats
                     .skipped_over_budget
                     .fetch_add(1, Ordering::SeqCst);
+                self.strategy.on_probe_result(&path, None).await;
                 continue;
             }
 
@@ -926,7 +1906,8 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
             let stats = self.stats.clone();
             let listener = listener.clone();
             let event_log = self.event_log.clone();
-            let strategy = self.strategy.name();
+            let strategy_impl = self.strategy.clone();
+            let strategy = strategy_impl.name();
             tasks.spawn(async move {
                 let result = node.probe(path.clone(), listener).await;
                 locked_msat.fetch_sub(amount_msat, Ordering::SeqCst);
@@ -935,9 +1916,11 @@ impl<T: SimNetwork + 'static, C: Clock + 'static> Prober<T, C> {
                     Ok(probe) => probe,
                     Err(e) => {
                         log::debug!("Background probe from {pubkey} not resolved: {e}");
+                        strategy_impl.on_probe_result(&path, None).await;
                         return;
                     },
                 };
+                strategy_impl.on_probe_result(&path, Some(&probe)).await;
 
                 if probe.result.payment_outcome == PaymentOutcome::Success {
                     stats.reached_destination.fetch_add(1, Ordering::SeqCst);
@@ -1135,9 +2118,27 @@ pub fn start_probing<T: SimNetwork + 'static, C: Clock + 'static>(
                 config.max_amount_msat,
                 seed,
             )),
+            ProbingStrategyConfig::BalanceDiscovery {
+                max_hops_to_target,
+                precision_msat,
+                max_concurrent_searches,
+                max_inconclusive,
+                incremental,
+            } => Box::new(
+                BalanceDiscoveryStrategy::new(
+                    node.clone(),
+                    max_hops_to_target,
+                    precision_msat,
+                    max_concurrent_searches,
+                    max_inconclusive,
+                    seed,
+                )
+                .with_incremental(incremental)
+                .with_event_log(event_log.clone()),
+            ),
         };
 
-        let interval = Duration::from_secs(config.interval_secs);
+        let interval = config.interval();
         let mut prober = Prober::new(node.clone(), strategy, interval, config.max_locked_msat)
             .with_start_offset(probing_start_offset(seed, &pubkey, interval));
         if let Some(event_log) = &event_log {
@@ -1524,6 +2525,434 @@ mod tests {
         assert_eq!(stats.skipped_over_budget.load(Ordering::SeqCst), 3);
 
         network.shutdown().await;
+    }
+
+    /// Sends a real payment of `amount_msat` from node `from` to node `to`, to move balances.
+    async fn pay(network: &TestNetwork, from: usize, to: usize, amount_msat: u64) {
+        let node = network.node(from);
+        let hash = node
+            .send_payment(network.pubkeys[to], amount_msat)
+            .await
+            .unwrap();
+        let result = node
+            .track_payment(&hash, network.shutdown.1.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.payment_outcome, PaymentOutcome::Success);
+    }
+
+    /// Runs a balance discovery strategy by hand for up to `max_probes` probes, feeding each result back to it.
+    async fn run_bda(
+        network: &TestNetwork,
+        strategy: &BalanceDiscoveryStrategy<SimGraph, SimulationClock>,
+        max_probes: usize,
+    ) {
+        let node = network.node(0);
+        for _ in 0..max_probes {
+            let Some(path) = strategy.next_probe().await else {
+                continue;
+            };
+            let probe = node
+                .probe(path.clone(), network.shutdown.1.clone())
+                .await
+                .unwrap();
+            strategy.on_probe_result(&path, Some(&probe)).await;
+        }
+    }
+
+    /// Reads the balance discovery log written to `dir`, as one map of column name to value per row.
+    fn read_bda_log(event_log: &EventLog, dir: &std::path::Path) -> Vec<HashMap<String, String>> {
+        event_log.flush().unwrap();
+        let path = dir.join("bda_balances_0.csv");
+        if !path.exists() {
+            return vec![];
+        }
+        let mut reader = csv::Reader::from_path(path).unwrap();
+        let headers = reader.headers().unwrap().clone();
+        reader
+            .records()
+            .map(|r| {
+                headers
+                    .iter()
+                    .map(String::from)
+                    .zip(r.unwrap().iter().map(String::from))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn bda_strategy(
+        network: &TestNetwork,
+        max_hops_to_target: usize,
+        event_log: &Arc<EventLog>,
+    ) -> BalanceDiscoveryStrategy<SimGraph, SimulationClock> {
+        BalanceDiscoveryStrategy::new(
+            network.node(0),
+            max_hops_to_target,
+            DEFAULT_BDA_PRECISION_MSAT,
+            DEFAULT_BDA_MAX_CONCURRENT_SEARCHES,
+            DEFAULT_BDA_MAX_INCONCLUSIVE,
+            Some(11),
+        )
+        .with_event_log(Some(event_log.clone()))
+    }
+
+    /// Tests that balance discovery measures a channel one hop away to within the precision: on A -- B -- C, A
+    /// measures how much B can send to C, after a payment has moved part of B's balance to C.
+    #[tokio::test]
+    async fn test_bda_measures_balance_one_hop_away() {
+        let capacity = 1_000_000_000;
+        let network = TestNetwork::new(3, &[(0, 1), (1, 2)], capacity).await;
+        pay(&network, 1, 2, 123_456_789).await;
+        let expected = capacity / 2 - 123_456_789;
+
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+        let strategy = bda_strategy(&network, 1, &event_log);
+
+        // A binary search over 500_000 sat to 1 sat takes about 19 probes.
+        run_bda(&network, &strategy, 25).await;
+        let rows = read_bda_log(&event_log, dir.path());
+        let row = &rows[0];
+        assert_eq!(row["scid"], "1");
+        assert_eq!(row["from_node"], network.pubkeys[1].to_string());
+        assert_eq!(row["to_node"], network.pubkeys[2].to_string());
+        assert_eq!(row["outcome"], "measured");
+        assert_eq!(row["hops_to_target"], "1");
+        assert_eq!(row["inconclusive"], "0");
+        assert_eq!(row["actual_sendable_msat"], expected.to_string());
+
+        let lower: u64 = row["lower_msat"].parse().unwrap();
+        let upper: u64 = row["upper_msat"].parse().unwrap();
+        assert!(lower <= expected && expected <= upper, "{lower} {upper}");
+        assert!(upper - lower < DEFAULT_BDA_PRECISION_MSAT);
+        let probes: u32 = row["probes"].parse().unwrap();
+        assert!((15..=25).contains(&probes), "{probes} probes");
+
+        network.shutdown().await;
+    }
+
+    /// Tests that balance discovery reaches channels further away when allowed to, and uses the error index to tell a
+    /// failure at an earlier hop (inconclusive) from a failure at the target. On A -- B -- C -- D, B can only send
+    /// 50_000 sat to C, so probes for C -- D above that fail at B -- C, and that search is abandoned.
+    #[tokio::test]
+    async fn test_bda_two_hops_and_earlier_failures() {
+        let capacity = 1_000_000_000;
+        let network = TestNetwork::new(4, &[(0, 1), (1, 2), (2, 3)], capacity).await;
+        pay(&network, 1, 2, 450_000_000).await;
+        pay(&network, 2, 3, 100_000_000).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+
+        // With one hop, only B -- C is a target.
+        let strategy = bda_strategy(&network, 1, &event_log);
+        strategy.next_probe().await.unwrap();
+        assert_eq!(strategy.state.lock().unwrap().targets.len(), 1);
+
+        let strategy = bda_strategy(&network, 2, &event_log);
+        run_bda(&network, &strategy, 40).await;
+        let rows = read_bda_log(&event_log, dir.path());
+        let by_scid = |scid: &str| rows.iter().find(|r| r["scid"] == scid).unwrap();
+
+        // B -- C is measured: B has 50_000 sat left.
+        let bc = by_scid("1");
+        assert_eq!(bc["outcome"], "measured");
+        let (lower, upper): (u64, u64) = (
+            bc["lower_msat"].parse().unwrap(),
+            bc["upper_msat"].parse().unwrap(),
+        );
+        assert!(lower <= 50_000_000 && 50_000_000 <= upper);
+
+        // C -- D is two hops away. C can send 600_000 sat, but every probe above B's 50_000 sat fails at B -- C,
+        // which says nothing about C -- D, so the search gives up.
+        let cd = by_scid("2");
+        assert_eq!(cd["hops_to_target"], "2");
+        assert_eq!(cd["outcome"], "abandoned");
+        assert_eq!(cd["inconclusive"], DEFAULT_BDA_MAX_INCONCLUSIVE.to_string());
+
+        network.shutdown().await;
+    }
+
+    /// Tests that a search ends as route-limited when the probing node can't send enough to test larger amounts, after
+    /// testing the most it can send. On A -- B -- C, B's balance towards C equals A's balance towards B, so the top of
+    /// the range can't be reached once B's fee is added.
+    #[tokio::test]
+    async fn test_bda_route_limited() {
+        let network = TestNetwork::new(3, &[(0, 1), (1, 2)], 1_000_000_000).await;
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+        let strategy = bda_strategy(&network, 1, &event_log);
+
+        run_bda(&network, &strategy, 40).await;
+        let rows = read_bda_log(&event_log, dir.path());
+        assert_eq!(rows[0]["outcome"], "route_limited");
+        // A can send 500_000 sat: 499_949_006 msat plus B's fee of 1_000 msat + 100 ppm (49_994 msat, rounded down).
+        assert_eq!(rows[0]["lower_msat"], "499949006");
+        assert_eq!(rows[0]["actual_sendable_msat"], "500000000");
+
+        network.shutdown().await;
+    }
+
+    /// Runs a balance discovery strategy by hand until the log has `rows` rows (or 100 probes were sent).
+    async fn run_bda_until(
+        network: &TestNetwork,
+        strategy: &BalanceDiscoveryStrategy<SimGraph, SimulationClock>,
+        event_log: &EventLog,
+        dir: &std::path::Path,
+        rows: usize,
+    ) -> Vec<HashMap<String, String>> {
+        for _ in 0..100 {
+            let log = read_bda_log(event_log, dir);
+            if log.len() >= rows {
+                return log;
+            }
+            run_bda(network, strategy, 1).await;
+        }
+        panic!("fewer than {rows} results after 100 probes");
+    }
+
+    /// Tests incremental re-measurement on A -- B -- C: the first search for B's balance towards C is a full binary
+    /// search, the next (with nothing changed) takes two probes, and after a payment moves the balance the checks
+    /// fail and the search finds the new balance.
+    #[tokio::test]
+    async fn test_bda_incremental_remeasurement() {
+        let capacity = 1_000_000_000;
+        let network = TestNetwork::new(3, &[(0, 1), (1, 2)], capacity).await;
+        pay(&network, 1, 2, 123_456_789).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+        let strategy = bda_strategy(&network, 1, &event_log).with_incremental(true);
+
+        let rows = run_bda_until(&network, &strategy, &event_log, dir.path(), 2).await;
+        let (first, second) = (&rows[0], &rows[1]);
+        assert_eq!(first["from_previous"], "false");
+        assert!(first["probes"].parse::<u32>().unwrap() > 10);
+        assert_eq!(second["sweep"], "1");
+        assert_eq!(second["from_previous"], "true");
+        assert_eq!(second["probes"], "2");
+        assert_eq!(second["outcome"], "measured");
+        assert_eq!(
+            (&second["lower_msat"], &second["upper_msat"]),
+            (&first["lower_msat"], &first["upper_msat"])
+        );
+
+        // Move 1_000_000 msat from B to C: the old lower bound no longer gets through.
+        pay(&network, 1, 2, 1_000_000).await;
+        let expected = capacity / 2 - 123_456_789 - 1_000_000;
+        let rows = run_bda_until(&network, &strategy, &event_log, dir.path(), 3).await;
+        let third = &rows[2];
+        assert_eq!(third["from_previous"], "true");
+        assert_eq!(third["outcome"], "measured");
+        assert!(third["probes"].parse::<u32>().unwrap() > 2);
+        let (lower, upper): (u64, u64) = (
+            third["lower_msat"].parse().unwrap(),
+            third["upper_msat"].parse().unwrap(),
+        );
+        assert!(lower <= expected && expected <= upper, "{lower} {upper}");
+
+        // Without incremental re-measurement, the second search starts from scratch.
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+        let strategy = bda_strategy(&network, 1, &event_log);
+        let rows = run_bda_until(&network, &strategy, &event_log, dir.path(), 2).await;
+        assert_eq!(rows[1]["from_previous"], "false");
+        assert!(rows[1]["probes"].parse::<u32>().unwrap() > 10);
+
+        network.shutdown().await;
+    }
+
+    /// Tests that several probes can share the probing node's own channel, while other channels carry one at a time.
+    /// On A -- B, with B also connected to C and D, both of B's channels are targets behind A's one channel to B.
+    #[tokio::test]
+    async fn test_bda_shares_own_channels() {
+        let network = TestNetwork::new(4, &[(0, 1), (1, 2), (1, 3)], 1_000_000_000).await;
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+        let strategy = bda_strategy(&network, 1, &event_log);
+
+        // Two probes go out without waiting for results: both over A -- B, to different targets.
+        let first = strategy.next_probe().await.unwrap();
+        let second = strategy.next_probe().await.unwrap();
+        assert_eq!(first.hops[0].short_channel_id, 0);
+        assert_eq!(second.hops[0].short_channel_id, 0);
+        let targets: HashSet<u64> = [
+            first.hops[1].short_channel_id,
+            second.hops[1].short_channel_id,
+        ]
+        .into();
+        assert_eq!(targets, HashSet::from([1, 2]));
+        {
+            let state = strategy.state.lock().unwrap();
+            assert_eq!(state.own_in_flight.get(&0), Some(&2));
+            assert_eq!(state.busy_scids, HashSet::from([1, 2]));
+        }
+
+        // Both targets have a probe in flight, so there is nothing else to send.
+        assert!(strategy.next_probe().await.is_none());
+
+        // Results release the channels.
+        for path in [first, second] {
+            let probe = network
+                .node(0)
+                .probe(path.clone(), network.shutdown.1.clone())
+                .await
+                .unwrap();
+            strategy.on_probe_result(&path, Some(&probe)).await;
+        }
+        {
+            let state = strategy.state.lock().unwrap();
+            assert!(state.own_in_flight.is_empty());
+            assert!(state.busy_scids.is_empty());
+        }
+
+        network.shutdown().await;
+    }
+
+    /// Tests that the prober runs balance discovery on a sub-second interval, feeding results back to the strategy,
+    /// and that searches start again from the top of the target list once they are all done.
+    #[tokio::test(start_paused = true)]
+    async fn test_prober_runs_bda_with_interval_ms() {
+        let capacity = 1_000_000_000;
+        let network = TestNetwork::new(4, &[(0, 1), (1, 2), (1, 3)], capacity).await;
+        pay(&network, 1, 2, 200_000_000).await;
+        pay(&network, 1, 3, 300_000_000).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let event_log = Arc::new(EventLog::new(dir.path().to_path_buf(), 1, UNIX_EPOCH));
+        let strategy = bda_strategy(&network, 1, &event_log);
+        let mut config = ProbingConfig::new(ProbingStrategyConfig::BalanceDiscovery {
+            max_hops_to_target: 1,
+            precision_msat: DEFAULT_BDA_PRECISION_MSAT,
+            max_concurrent_searches: DEFAULT_BDA_MAX_CONCURRENT_SEARCHES,
+            max_inconclusive: DEFAULT_BDA_MAX_INCONCLUSIVE,
+            incremental: false,
+        });
+        config.interval_ms = Some(10);
+        assert_eq!(config.interval(), Duration::from_millis(10));
+
+        let prober = Prober::new(
+            network.node(0),
+            Box::new(strategy),
+            config.interval(),
+            u64::MAX,
+        );
+        let stats = prober.stats();
+        network
+            .tasks
+            .spawn(prober.run(network.tasks.clone(), network.shutdown.1.clone()));
+
+        // 100 probes in one second: enough for both channels, twice.
+        tokio::time::sleep(Duration::from_millis(1005)).await;
+        assert_eq!(stats.sent.load(Ordering::SeqCst), 100);
+
+        let rows = read_bda_log(&event_log, dir.path());
+        let measured = |scid: &str, sweep: &str| {
+            rows.iter()
+                .any(|r| r["scid"] == scid && r["sweep"] == sweep && r["outcome"] == "measured")
+        };
+        assert!(measured("1", "0") && measured("2", "0"), "{rows:?}");
+        assert!(measured("1", "1") || measured("2", "1"), "{rows:?}");
+        for row in &rows {
+            let (lower, upper, actual): (u64, u64, u64) = (
+                row["lower_msat"].parse().unwrap(),
+                row["upper_msat"].parse().unwrap(),
+                row["actual_sendable_msat"].parse().unwrap(),
+            );
+            assert!(lower <= actual && actual <= upper, "{row:?}");
+        }
+
+        network.shutdown().await;
+    }
+
+    /// Tests that the default probing interval is still 10 seconds, and that `interval_ms` replaces it when set.
+    #[test]
+    fn test_probing_interval() {
+        let config: ProbingConfig =
+            serde_json::from_str(r#"{"strategy": {"random_walk": {"max_hops": 4}}}"#).unwrap();
+        assert_eq!(config.interval(), Duration::from_secs(10));
+
+        let config: ProbingConfig = serde_json::from_str(
+            r#"{"strategy": {"random_walk": {"max_hops": 4}}, "interval_secs": 30, "interval_ms": 250}"#,
+        )
+        .unwrap();
+        assert_eq!(config.interval(), Duration::from_millis(250));
+
+        let mut config = config;
+        config.interval_ms = Some(0);
+        assert!(config.validate().is_err());
+    }
+
+    /// Tests parsing and validation of the balance discovery strategy's settings.
+    #[test]
+    fn test_bda_config() {
+        let config: ProbingConfig =
+            serde_json::from_str(r#"{"strategy": {"balance_discovery": {}}}"#).unwrap();
+        assert_eq!(
+            config.strategy,
+            ProbingStrategyConfig::BalanceDiscovery {
+                max_hops_to_target: DEFAULT_BDA_MAX_HOPS_TO_TARGET,
+                precision_msat: DEFAULT_BDA_PRECISION_MSAT,
+                max_concurrent_searches: DEFAULT_BDA_MAX_CONCURRENT_SEARCHES,
+                max_inconclusive: DEFAULT_BDA_MAX_INCONCLUSIVE,
+                incremental: false,
+            }
+        );
+        assert_eq!(config.strategy.name(), "balance_discovery");
+        assert!(config.validate().is_ok());
+
+        let config: ProbingConfig = serde_json::from_str(
+            r#"{"strategy": {"balance_discovery": {"max_hops_to_target": 3, "precision_msat": 10,
+                "max_concurrent_searches": 5, "max_inconclusive": 2, "incremental": true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.strategy,
+            ProbingStrategyConfig::BalanceDiscovery {
+                max_hops_to_target: 3,
+                precision_msat: 10,
+                max_concurrent_searches: 5,
+                max_inconclusive: 2,
+                incremental: true,
+            }
+        );
+
+        let invalid =
+            |strategy: ProbingStrategyConfig| ProbingConfig::new(strategy).validate().is_err();
+        let valid = ProbingStrategyConfig::BalanceDiscovery {
+            max_hops_to_target: 1,
+            precision_msat: 1,
+            max_concurrent_searches: 1,
+            max_inconclusive: 1,
+            incremental: false,
+        };
+        for field in 0..4 {
+            let mut s = valid.clone();
+            if let ProbingStrategyConfig::BalanceDiscovery {
+                max_hops_to_target,
+                precision_msat,
+                max_concurrent_searches,
+                max_inconclusive,
+                ..
+            } = &mut s
+            {
+                match field {
+                    0 => *max_hops_to_target = 0,
+                    1 => *precision_msat = 0,
+                    2 => *max_concurrent_searches = 0,
+                    _ => *max_inconclusive = 0,
+                }
+            }
+            assert!(invalid(s), "field {field}");
+        }
+        assert!(invalid(ProbingStrategyConfig::BalanceDiscovery {
+            max_hops_to_target: MAX_PATH_LENGTH_ESTIMATE as usize,
+            precision_msat: 1,
+            max_concurrent_searches: 1,
+            max_inconclusive: 1,
+            incremental: false,
+        }));
     }
 
     /// Tests parsing of the probing section of a simulation file, including defaults.

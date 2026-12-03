@@ -1,12 +1,14 @@
 //! Combined results logs for payments and probes.
 //!
-//! When results are written, a simulation produces two logs in addition to the payment results CSV:
+//! When results are written, a simulation produces up to three logs in addition to the payment results CSV:
 //! - `events_<start time>.csv`: one row per payment and per probe, with the same columns as the payment results plus a
 //!   `kind` column (`payment` or `probe`) and columns describing where and why a failed HTLC failed.
 //! - `probe_balances_<start time>.csv`: one row per channel on a probe's path, written when the probe resolves, that
 //!   compares the probing node's scorer estimate of the channel's liquidity with the channel's actual balance.
+//! - `bda_balances_<start time>.csv`: one row per finished balance discovery search (the `balance_discovery` probing
+//!   strategy), with the measured bounds on one channel direction's balance and, for analysis, its actual state.
 //!
-//! Files are only created once their first row is written, so a simulation without probing has no balances log.
+//! Files are only created once their first row is written, so a simulation without probing has no balances logs.
 
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
@@ -152,6 +154,56 @@ pub struct ProbeBalanceRecord {
     pub strategy: &'static str,
 }
 
+/// A row in the balance discovery log: the result of one binary search for the balance of one channel direction, by
+/// the `balance_discovery` probing strategy.
+#[derive(Debug, Clone, Serialize)]
+pub struct BdaBalanceRecord {
+    /// The simulation time at which the search finished.
+    #[serde(with = "serde_millis")]
+    pub time: SystemTime,
+    /// The simulation time at which the search started.
+    #[serde(with = "serde_millis")]
+    pub start_time: SystemTime,
+    /// The probing node.
+    pub observer: PublicKey,
+    /// The short channel id of the target channel.
+    pub scid: u64,
+    /// The node whose balance was measured: the sender over the target channel in the probes' direction.
+    pub from_node: PublicKey,
+    /// The other end of the target channel.
+    pub to_node: PublicKey,
+    /// The total capacity of the channel.
+    pub capacity_msat: u64,
+    /// The largest amount that a probe carried over the channel: `from_node` can send at least this much.
+    pub lower_msat: u64,
+    /// The largest amount that `from_node` may be able to send: one less than the smallest amount that failed at the
+    /// channel for lack of balance, or the largest amount that could be tested if none did.
+    pub upper_msat: u64,
+    /// How the search ended: `measured` (bounds within the precision), `at_htlc_max` (the largest amount the
+    /// channel's maximum HTLC size allows got through, so the balance may be higher than `upper_msat`),
+    /// `route_limited` (the probing node couldn't route a larger amount to the channel), or `abandoned` (too many
+    /// probes said nothing about the channel).
+    pub outcome: &'static str,
+    /// The number of probes sent for this search.
+    pub probes: u32,
+    /// The number of those probes that said nothing about the channel.
+    pub inconclusive: u32,
+    /// The number of hops before the target channel on the last probe's path.
+    pub hops_to_target: usize,
+    /// The sweep of the target list that this search belongs to, starting at 0.
+    pub sweep: u64,
+    /// Whether the search started by checking the channel's last measurement (incremental re-measurement).
+    pub from_previous: bool,
+    /// For analysis only: `from_node`'s actual balance in the channel when the search finished, excluding outgoing
+    /// HTLCs that are in flight.
+    pub actual_balance_msat: Option<u64>,
+    /// For analysis only: the largest HTLC that `from_node` could actually send over the channel when the search
+    /// finished.
+    pub actual_sendable_msat: Option<u64>,
+    /// The probing strategy (always `balance_discovery`).
+    pub strategy: &'static str,
+}
+
 /// Writes historical buckets as a single space-separated field, or an empty field if there are none.
 fn serialize_buckets<S: serde::Serializer>(
     buckets: &Option<[u16; 32]>,
@@ -214,6 +266,7 @@ impl LazyWriter {
 pub struct EventLog {
     events: StdMutex<LazyWriter>,
     balances: StdMutex<LazyWriter>,
+    bda_balances: StdMutex<LazyWriter>,
 }
 
 impl EventLog {
@@ -236,6 +289,7 @@ impl EventLog {
         EventLog {
             events: writer("events"),
             balances: writer("probe_balances"),
+            bda_balances: writer("bda_balances"),
         }
     }
 
@@ -299,13 +353,25 @@ impl EventLog {
             .queue(record)
     }
 
-    /// Flushes both logs to disk.
+    /// Writes a row to the balance discovery log.
+    pub fn log_bda_balance(&self, record: &BdaBalanceRecord) -> Result<(), SimulationError> {
+        self.bda_balances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue(record)
+    }
+
+    /// Flushes every log to disk.
     pub fn flush(&self) -> Result<(), SimulationError> {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .flush()?;
         self.balances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush()?;
+        self.bda_balances
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .flush()

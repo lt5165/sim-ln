@@ -314,8 +314,8 @@ The same directory also contains:
     for failed payments and probes.
   * `hop_count`: the number of channels in the route, for payments and
     probes that had one on a simulated network.
-  * `strategy`: the probing strategy that sent a probe (`high_degree` or
-    `random_walk`). Empty for payments.
+  * `strategy`: the probing strategy that sent a probe (`high_degree`,
+    `random_walk` or `balance_discovery`). Empty for payments.
 
   `payment_outcome` is written in full, e.g. `IndexFailure(2)` for a
   failure at the channel at hop index 2 of the path. For probes, `Success`
@@ -328,6 +328,20 @@ The same directory also contains:
   and the largest HTLC it could actually send (`actual_sendable_msat`).
   Rows link to the events log by `probe_hash`, and `strategy` is the
   probing strategy that sent the probe.
+* `bda_balances_{timestamp}.csv` (only with the `balance_discovery`
+  probing strategy): one row per finished balance search, with the
+  measured channel (`scid`, `from_node`, `to_node`, `capacity_msat`), the
+  measured bounds on how much `from_node` can send over it (`lower_msat`
+  to `upper_msat`), how the search ended (`outcome`: `measured`,
+  `at_htlc_max`, `route_limited` or `abandoned`), its start and end times
+  (`start_time`, `time`), the number of probes it took (`probes`, of
+  which `inconclusive` said nothing about the channel), the hops between
+  the probing node and the channel (`hops_to_target`), which pass over
+  the target list it belongs to (`sweep`), and whether it started from the
+  channel's last measurement (`from_previous`, with `incremental`). For analysis, it also records
+  the channel's actual state when the search finished
+  (`actual_balance_msat`, `actual_sendable_msat`); the strategy itself
+  never reads it.
 
   LDK's scorer keeps two models of each channel, and the log records
   both:
@@ -656,7 +670,7 @@ Probing is configured with an optional `probing` section:
 }
 ```
 
-Two strategies are available, ported from LDK Node:
+Three strategies are available. The first two are ported from LDK Node:
 * `high_degree` (`top_node_count`): probes towards the most-connected
   nodes in the network, along the route that the node's scorer would
   choose. Each target is skipped for `cooldown_secs` after it is probed.
@@ -665,14 +679,64 @@ Two strategies are available, ported from LDK Node:
 * `random_walk` (`max_hops`): probes along a random walk of 2 to
   `max_hops` hops from one of the node's channels, which explores
   channels the scorer would not choose.
+* `balance_discovery`: the error-message ("oracle") balance discovery
+  attack (Herrera-Joancomartí et al. 2019, Kappos et al. 2021), meant to
+  be run by a single attacking node. It measures how much the sending end
+  of a channel can send over it, by binary search: each probe ends with
+  the target channel, and the probe's error says whether it got through
+  the channel (it reached the destination) or failed there for lack of
+  balance. Failures elsewhere on the path, or for other reasons, are
+  inconclusive. Results are written to `bda_balances_{timestamp}.csv`.
+  Its settings, all optional:
+  * `max_hops_to_target` (default 1): channels whose sending end is at
+    most this many hops from the probing node are measured, one direction
+    per channel. With 1, every probe is `attacker -> X -> Y`, the setup in
+    the literature, so the attacker needs channels to the nodes whose
+    channels it measures, with enough outbound liquidity.
+  * `precision_msat` (default 1000): a search stops once the balance is
+    known to within this many msat.
+  * `max_concurrent_searches` (default 100): channels searched at once.
+    Each search has at most one probe in flight. No channel other than the
+    node's own is on the path of two of its in-flight probes, so its probes
+    don't disturb each other's measurements; its own channels can carry
+    several probes at once, within their outbound liquidity.
+  * `max_inconclusive` (default 3): a search is abandoned after this many
+    inconclusive probes.
+  * `incremental` (default false): when a channel comes round again, first
+    check its last measurement with two probes (its old lower bound should
+    still get through, and one more than its old upper bound should still
+    fail). If both hold the channel is unchanged and the search ends there;
+    otherwise it carries on with a binary search over the remaining range.
+    This makes repeat sweeps much cheaper, but it is an extension: the
+    published attack searches from scratch each time.
+
+  Channels are measured in a random order that is fixed for the run,
+  starting again from the top once all have been measured. Probe amounts
+  are chosen by the search, so `min_amount_msat` and `max_amount_msat` do
+  not apply, but `max_locked_msat` does: set it high enough for probes of
+  up to the targets' capacities. To measure many channels, use a short
+  `interval_ms`.
+
+  ```
+  "probing": {
+    "default": "none",
+    "groups": [
+      { "nodes": ["02aa..."],
+        "strategy": { "balance_discovery": { "max_hops_to_target": 1 } },
+        "interval_ms": 10,
+        "max_locked_msat": 100000000000000 }
+    ]
+  }
+  ```
 
 Only `strategy` is required. If `nodes` is empty or omitted, every node
 in `sim_network` probes. Each node sends at most one probe every
-`interval_secs`, with an amount chosen between `min_amount_msat` and
+`interval_secs` (10 by default), or every `interval_ms` milliseconds if
+that is set, with an amount chosen between `min_amount_msat` and
 `max_amount_msat`, and never has more than `max_locked_msat` locked in
 in-flight probes. Each node starts probing after a random offset within
-its first `interval_secs`, so that nodes' probes are spread over time
-rather than all sent at the same instant. When `--fix-seed` is set,
+its first interval, so that nodes' probes are spread over time rather
+than all sent at the same instant. When `--fix-seed` is set,
 probing (including these offsets) is deterministic.
 
 Different nodes can probe with different strategies and settings by
