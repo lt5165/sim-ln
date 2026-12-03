@@ -5,6 +5,7 @@ use self::clock::Clock;
 use async_trait::async_trait;
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Network;
+use lightning::routing::router::RouteHop;
 use lightning::types::features::NodeFeatures;
 use lightning::types::payment::PaymentHash;
 use rand::{Rng, RngCore, SeedableRng};
@@ -455,10 +456,10 @@ pub struct PaymentResult {
     /// network provides this. Not included in the payment results CSV, to keep its format unchanged.
     #[serde(skip)]
     pub fee_msat: Option<u64>,
-    /// The number of hops (channels) in the route that the payment was sent over, when it had one. Only the simulated
-    /// network provides this. Not included in the payment results CSV, to keep its format unchanged.
+    /// The hops of the route that the payment was sent over, in order from the sender, when it had one. Only the
+    /// simulated network provides this. Not included in the payment results CSV, to keep its format unchanged.
     #[serde(skip)]
-    pub hop_count: Option<usize>,
+    pub route: Option<Vec<RouteHop>>,
 }
 
 /// Details of where and why an HTLC failed in the simulated network.
@@ -483,7 +484,7 @@ impl PaymentResult {
             payment_outcome: PaymentOutcome::NotDispatched,
             failure: None,
             fee_msat: None,
-            hop_count: None,
+            route: None,
         }
     }
 
@@ -496,7 +497,7 @@ impl PaymentResult {
             payment_outcome: PaymentOutcome::TrackPaymentFailed,
             failure: None,
             fee_msat: None,
-            hop_count: None,
+            route: None,
         }
     }
 }
@@ -2511,7 +2512,7 @@ mod tests {
                 payment_outcome: crate::PaymentOutcome::Success,
                 failure: None,
                 fee_msat: None,
-                hop_count: None,
+                route: None,
             })
         });
 

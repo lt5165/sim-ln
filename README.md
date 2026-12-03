@@ -316,6 +316,12 @@ The same directory also contains:
     probes that had one on a simulated network.
   * `strategy`: the probing strategy that sent a probe (`high_degree`,
     `random_walk` or `balance_discovery`). Empty for payments.
+  * `route_scids` and `route_nodes`: the route of a payment or probe that
+    had one on a simulated network, as space-separated lists in order from
+    the sender: the short channel id of each channel, and the node at the
+    far end of each channel (the last is the destination). For a failed
+    payment or probe this is the whole route attempted, and `failed_scid`
+    is the channel on it that could not carry the HTLC.
 
   `payment_outcome` is written in full, e.g. `IndexFailure(2)` for a
   failure at the channel at hop index 2 of the path. For probes, `Success`

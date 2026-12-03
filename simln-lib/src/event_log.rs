@@ -66,6 +66,15 @@ pub struct EventRecord {
     pub hop_count: Option<usize>,
     /// The probing strategy that sent a probe (e.g. `high_degree`). Empty for payments.
     pub strategy: Option<&'static str>,
+    /// The short channel ids of the route's channels, in order from the sender, separated by spaces. Empty when there
+    /// was no route. For a failed payment or probe, this is the whole route attempted; `failed_scid` is the channel on
+    /// it that could not carry the HTLC.
+    #[serde(serialize_with = "serialize_list")]
+    pub route_scids: Option<Vec<u64>>,
+    /// The node at the far end of each of the route's channels, in the same order as `route_scids`, separated by
+    /// spaces: the first is the sender's peer and the last is the destination. Empty when there was no route.
+    #[serde(serialize_with = "serialize_list")]
+    pub route_nodes: Option<Vec<PublicKey>>,
 }
 
 impl EventRecord {
@@ -92,8 +101,16 @@ impl EventRecord {
             failure_reason: failure.map(|f| f.reason.clone()),
             failure_detail: failure.map(|f| f.detail.clone()),
             fee_msat: result.fee_msat,
-            hop_count: result.hop_count,
+            hop_count: result.route.as_ref().map(|hops| hops.len()),
             strategy: None,
+            route_scids: result
+                .route
+                .as_ref()
+                .map(|hops| hops.iter().map(|hop| hop.short_channel_id).collect()),
+            route_nodes: result
+                .route
+                .as_ref()
+                .map(|hops| hops.iter().map(|hop| hop.pubkey).collect()),
         }
     }
 }
@@ -221,6 +238,23 @@ fn serialize_buckets<S: serde::Serializer>(
     }
 }
 
+/// Writes a list as a single space-separated field, or an empty field if there is none.
+fn serialize_list<T: std::fmt::Display, S: serde::Serializer>(
+    list: &Option<Vec<T>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match list {
+        Some(list) => serializer.serialize_str(
+            &list
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        None => serializer.serialize_str(""),
+    }
+}
+
 /// Writes an outcome in full (e.g. `IndexFailure(2)`). The CSV writer would otherwise write only the index for
 /// `IndexFailure`, dropping the variant name.
 fn serialize_outcome<S: serde::Serializer>(
@@ -341,6 +375,8 @@ impl EventLog {
             &probe.result,
         );
         record.hop_count = Some(path.hops.len());
+        record.route_scids = Some(path.hops.iter().map(|hop| hop.short_channel_id).collect());
+        record.route_nodes = Some(path.hops.iter().map(|hop| hop.pubkey).collect());
         record.strategy = Some(strategy);
         self.log_event(&record)
     }
@@ -383,6 +419,8 @@ mod tests {
     use super::*;
     use crate::test_utils::get_random_keypair;
     use crate::FailureDetails;
+    use lightning::routing::router::RouteHop;
+    use lightning::types::features::{ChannelFeatures, NodeFeatures};
     use std::time::Duration;
 
     fn read_csv(path: &std::path::Path) -> Vec<Vec<String>> {
@@ -403,7 +441,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let log = EventLog::new(dir.path().to_path_buf(), 1, start);
-        let (source, destination) = (get_random_keypair().1, get_random_keypair().1);
+        let (source, peer, destination) = (
+            get_random_keypair().1,
+            get_random_keypair().1,
+            get_random_keypair().1,
+        );
+        let hop = |pubkey, short_channel_id| RouteHop {
+            pubkey,
+            node_features: NodeFeatures::empty(),
+            short_channel_id,
+            channel_features: ChannelFeatures::empty(),
+            fee_msat: 0,
+            cltv_expiry_delta: 0,
+            maybe_announced_channel: true,
+        };
+        let route = vec![hop(peer, 7), hop(destination, 9)];
 
         log.log_event(&EventRecord::new(
             EventKind::Payment,
@@ -417,7 +469,7 @@ mod tests {
                 payment_outcome: PaymentOutcome::Success,
                 failure: None,
                 fee_msat: Some(1_234),
-                hop_count: Some(3),
+                route: Some(route),
             },
         ))
         .unwrap();
@@ -437,7 +489,7 @@ mod tests {
                     detail: "InsufficientBalance: amount: 2000 > balance: 10".to_string(),
                 }),
                 fee_msat: None,
-                hop_count: None,
+                route: None,
             },
         ))
         .unwrap();
@@ -460,18 +512,22 @@ mod tests {
                 "failure_detail",
                 "fee_msat",
                 "hop_count",
-                "strategy"
+                "strategy",
+                "route_scids",
+                "route_nodes"
             ]
         );
         assert_eq!(rows[1][0], "payment");
         assert_eq!(rows[1][7], "Success");
-        assert_eq!(rows[1][8..], ["", "", "", "1234", "3", ""]);
+        assert_eq!(rows[1][8..14], ["", "", "", "1234", "2", ""]);
+        assert_eq!(rows[1][14], "7 9");
+        assert_eq!(rows[1][15], format!("{peer} {destination}"));
         assert_eq!(rows[2][0], "probe");
         assert_eq!(rows[2][7], "IndexFailure(2)");
         assert_eq!(rows[2][8], "42");
         assert_eq!(rows[2][9], "InsufficientBalance");
         assert_eq!(rows[2][11], "");
-        assert_eq!(rows[2][12], "");
+        assert_eq!(rows[2][12..], ["", "", "", ""]);
 
         // No probe balances were logged, so there should be no balances file.
         assert!(!dir.path().join("probe_balances_1700000000.csv").exists());
